@@ -23,6 +23,7 @@ egui_extras = { version = "0.38", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 keyring = "4"
 lofty = "0.26"
+regex = "1"
 rfd = "0.18"
 rubato = "5"
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -36,6 +37,7 @@ symphonia-adapter-libopus = "0.3"
 sys-locale = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 unicode-normalization = "0.1"
+unicode-properties = "0.1"
 ureq = "3"
 webbrowser = "1"
 
