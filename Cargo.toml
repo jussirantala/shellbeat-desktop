@@ -20,6 +20,7 @@ cpal = "0.18"
 directories = "6"
 eframe = "0.38"
 egui_extras = { version = "0.38", features = ["image"] }
+fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 keyring = "4"
 lofty = "0.26"
@@ -37,6 +38,7 @@ souvlaki = "0.9"
 symphonia = { version = "0.6", features = ["all"] }
 symphonia-adapter-libopus = "0.3"
 sys-locale = "0.3"
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 unicode-normalization = "0.1"
 unicode-properties = "0.1"
@@ -45,7 +47,6 @@ webbrowser = "1"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
-tempfile = "3"
 
 [profile.release]
 lto = "thin"
