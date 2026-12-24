@@ -4753,6 +4753,7 @@ dependencies = [
  "image",
  "keyring",
  "lofty",
+ "regex",
  "rfd",
  "rubato",
  "rusqlite",
@@ -4767,6 +4768,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-normalization",
+ "unicode-properties",
  "ureq",
  "webbrowser",
 ]
