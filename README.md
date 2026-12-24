@@ -3,7 +3,19 @@
 Desktop version of [Shellbeat](https://github.com/jussirantala/harbour-shellbeat), a music player that
 plays your music straight from an SSH/SFTP server and from local folders.
 
-**Status:** just started. There is no application to install yet.
+**Status:** in development. There is no release to install yet.
+
+## Build
+
+Needs [Rust](https://rustup.rs) and CMake.
+
+```sh
+cargo run --release          # macOS and Windows
+tools/package-macos.sh       # Shellbeat.app in a disk image, in dist/
+```
+
+Pushing a `vX.Y.Z` tag builds the macOS (universal) and Windows (x64) packages and publishes them on the
+Releases page.
 
 ## Contributing
 

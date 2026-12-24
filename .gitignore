@@ -12,3 +12,4 @@ notes/
 
 # Cargo
 /target/
+/dist/

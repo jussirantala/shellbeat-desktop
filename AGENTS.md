@@ -1,7 +1,10 @@
 # Agent instructions for shellbeat-desktop
 
 Desktop version of [Shellbeat](https://github.com/jussirantala/harbour-shellbeat), a music player for
-local folders and SSH/SFTP servers. No application code or technology choice yet.
+local folders and SSH/SFTP servers, for macOS and Windows. One Rust crate with an egui interface.
+
+- Build and test: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
+- Releases: see the header of `.github/workflows/release.yml`.
 
 ## Commits
 
