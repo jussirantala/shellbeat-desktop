@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
@@ -37,7 +37,7 @@ jobs:
       # The codec tests encode their fixtures with ffmpeg and skip themselves without it.
       - run: brew install ffmpeg
         if: runner.os == 'macOS'
-      - run: choco install ffmpeg-full --no-progress -y
+      - run: choco install ffmpeg --no-progress -y
         if: runner.os == 'Windows'
       - run: cargo fmt --check
         if: runner.os == 'macOS'
