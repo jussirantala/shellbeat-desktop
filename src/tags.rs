@@ -18,6 +18,7 @@ use lofty::id3::v2::{
 use lofty::ogg::tag::VorbisComments;
 use lofty::ogg::{OggPictureStorage, OpusFile, VorbisFile};
 
+use crate::grouping::music_brainz_ids;
 use crate::model::Track;
 
 pub trait ReadSeek: Read + Seek + Send {}
@@ -358,19 +359,6 @@ fn assign_credit<'a>(
     }
 }
 
-/// Lowercase UUIDs that stand alone in the text.
-fn music_brainz_ids(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
-        .filter(|word| {
-            word.len() == 36
-                && word
-                    .bytes()
-                    .enumerate()
-                    .all(|(i, byte)| matches!(i, 8 | 13 | 18 | 23) == (byte == b'-'))
-        })
-        .map(str::to_ascii_lowercase)
-}
-
 /// Stores the ids when the description of a TXXX frame, Vorbis comment or MP4 item is a "MusicBrainz ... Id".
 fn add_mbids(track: &mut Track, description: &str, text: &str) {
     let name: String = description
@@ -383,7 +371,10 @@ fn add_mbids(track: &mut Track, description: &str, text: &str) {
         "musicbrainzalbumartistid" => &mut track.album_artist_mbids,
         "musicbrainzalbumid" => {
             if track.release_mbid.is_empty() {
-                track.release_mbid = music_brainz_ids(text).next().unwrap_or_default();
+                track.release_mbid = music_brainz_ids(text)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
             }
             return;
         }

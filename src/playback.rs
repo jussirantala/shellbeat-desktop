@@ -753,7 +753,7 @@ impl<B: AudioBackend> Player<B> {
 
     /// Every item remembers its position before the shuffle.
     fn shuffle_items(&mut self, current: usize) {
-        let order = shuffle_order(self.queue.items.len(), current, random_seed());
+        let order = shuffle_order(self.queue.items.len(), Some(current), random_seed());
         self.reorder(&order, current);
         for (item, position) in self.queue.items.iter_mut().zip(order) {
             item.orig = position + 1;

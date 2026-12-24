@@ -575,6 +575,11 @@ mod tests {
         paths
     }
 
+    /// A file that holds only an ID3v1 tag.
+    fn tagged(title: &str) -> String {
+        format!("TAG{title:\0<125}")
+    }
+
     /// Answers like ffprobe for every path that does not contain "bad".
     fn probe(command: &str, stdin: &[u8]) -> Option<(Vec<u8>, u32)> {
         if command == ffprobe_check_command() {
@@ -597,7 +602,7 @@ mod tests {
         setup.server.add("/music/new.mp3", "new");
         setup.server.add("/music/sub/changed.mp3", "changed");
         setup.server.add("/music/same.mp3", "same");
-        setup.server.add("/music/bad.mp3", "read by sftp");
+        setup.server.add("/music/bad.mp3", tagged("read by sftp"));
         setup.server.add("/music/cover.jpg", "x");
         setup.cache("/music/same.mp3", 4);
         setup.cache("/music/sub/changed.mp3", 1);
@@ -611,7 +616,7 @@ mod tests {
         assert_eq!(scan.tracks.len(), 4);
         assert_eq!((scan.mode, scan.error.clone()), (ScanSource::Mixed, None));
         assert_eq!((scan.files_found, scan.files_updated), (4, 3));
-        assert_eq!(scan.tag_bytes_read, "read by sftp".len() as u64);
+        assert_eq!(scan.tag_bytes_read, 128);
         let new = scan.tracks.iter().find(|t| t.path == probed[0]).unwrap();
         assert_eq!((&*new.source_id, new.size, new.mtime), ("id", 3, 1000));
         let sftp = ScanProgress::Sftp { done: 1, total: 1 };
@@ -628,7 +633,7 @@ mod tests {
     fn sftp_only_and_missing_ffprobe() {
         for mode in [ScanMode::SftpOnly, ScanMode::Auto] {
             let mut setup = Setup::new(|_, _| Some((Vec::new(), 1)));
-            setup.server.add("/music/-a.mp3", "tag");
+            setup.server.add("/music/-a.mp3", tagged("tag"));
             setup.source.scan_mode = mode;
             let scan = setup.scan(&|_| {}).unwrap();
             assert_eq!(paths(&scan, "tag"), ["/music/-a.mp3"]);
@@ -656,7 +661,7 @@ mod tests {
         // The connection drops as soon as the probe starts.
         let setup =
             Setup::new(|command, _| (command == ffprobe_check_command()).then(|| (Vec::new(), 0)));
-        setup.server.add("/music/a.mp3", "tag");
+        setup.server.add("/music/a.mp3", tagged("tag"));
         let scan = setup.scan(&|_| {}).unwrap();
         assert_eq!(paths(&scan, "tag"), ["/music/a.mp3"]);
         assert_eq!((scan.mode, scan.error), (ScanSource::Sftp, None));
