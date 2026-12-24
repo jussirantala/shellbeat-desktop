@@ -1,0 +1,11 @@
+# Build output
+build/
+build-*/
+
+# Personal notes and drafts (keep them out of the repository)
+notes/
+*.local.md
+/plan.md
+
+# Personal Claude Code settings
+.claude/settings.local.json

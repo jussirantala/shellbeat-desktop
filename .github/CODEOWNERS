@@ -1,0 +1,11 @@
+# Code owners for shellbeat-desktop.
+# Every pull request to main needs a review from the listed owner.
+
+# Default owner for everything in the repository.
+*                       @jussirantala
+
+# Licensing
+/LICENSE.md             @jussirantala
+
+# Repository settings, CI and funding
+/.github/               @jussirantala

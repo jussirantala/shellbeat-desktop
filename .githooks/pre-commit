@@ -1,0 +1,8 @@
+#!/bin/sh
+# Pre-commit hook: only check the files that are about to be committed.
+# Installed with tools/install-hooks.sh (sets core.hooksPath to .githooks).
+
+root="$(git rev-parse --show-toplevel)" || exit 1
+cd "$root" || exit 1
+
+exec tools/check.sh --staged
