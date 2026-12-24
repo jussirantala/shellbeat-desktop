@@ -9,3 +9,6 @@ notes/
 
 # Personal Claude Code settings
 .claude/settings.local.json
+
+# Cargo
+/target/

@@ -1,0 +1,48 @@
+[package]
+name = "shellbeat-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Music player for SFTP/SSH servers and local folders"
+license-file = "LICENSE.md"
+repository = "https://github.com/jussirantala/shellbeat-desktop"
+publish = false
+
+[lib]
+name = "shellbeat"
+
+[[bin]]
+name = "shellbeat"
+path = "src/main.rs"
+
+[dependencies]
+cpal = "0.18"
+directories = "6"
+eframe = "0.38"
+egui_extras = { version = "0.38", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+keyring = "4"
+lofty = "0.26"
+rfd = "0.18"
+rubato = "5"
+rusqlite = { version = "0.44", features = ["bundled"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+souvlaki = "0.9"
+symphonia = { version = "0.6", features = ["all"] }
+symphonia-adapter-libopus = "0.3"
+sys-locale = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+unicode-normalization = "0.1"
+ureq = "3"
+webbrowser = "1"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
