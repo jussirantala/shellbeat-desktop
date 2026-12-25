@@ -229,6 +229,25 @@ impl ServerForm {
                 widgets::spinner(ui, 22.0);
             }
         });
+        let draft = &self.draft;
+        let (typed, saved, texts) = if draft.use_key {
+            let texts = [
+                "Tests with the passphrase typed above",
+                "Tests with the saved passphrase",
+            ];
+            (&draft.passphrase, draft.has_passphrase, texts)
+        } else {
+            let texts = [
+                "Tests with the password typed above",
+                "Tests with the saved password",
+            ];
+            (&draft.password, draft.has_password, texts)
+        };
+        if !typed.is_empty() {
+            small(ui, tr(texts[0]));
+        } else if saved {
+            small(ui, tr(texts[1]));
+        }
         if !self.test_error.is_empty() {
             ui.colored_label(SECONDARY_HIGHLIGHT, &self.test_error);
         }

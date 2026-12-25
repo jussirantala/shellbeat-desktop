@@ -15,7 +15,7 @@ Website: <https://jussirantala.github.io/shellbeat-desktop/>, made from `docs/` 
 - Hides duplicates: a local copy wins, then lossless audio, then the higher bit rate.
 - Each source has its own switch. Switched off, it disappears from the library without losing its index.
 - Reads tags on the server when it has `ffprobe`, otherwise from parts of each file over SFTP. Rescans read
-  only what changed.
+  only what changed, and saving a server scans only that server, or nothing when just its name or login changed.
 - Playlists, with M3U8 export; the queue can be reordered and saved as a playlist.
 - Select several artists, albums or tracks to play, queue or add them to a playlist.
 
@@ -37,7 +37,8 @@ Website: <https://jussirantala.github.io/shellbeat-desktop/>, made from `docs/` 
 - Shows a new server's key fingerprint before the first login and stops when the key changes.
 - An alternative address, for example a VPN one, for when the main address cannot be reached.
 - Passwords are kept in the macOS Keychain or the Windows Credential Manager.
-- Save a copy of a track to your computer. Shellbeat never writes to the server.
+- Save a copy of a track to your computer: the original file, or an MP3 of up to 320 kbps that the server makes
+  (needs `ffmpeg` with `libmp3lame` there). Shellbeat never writes to the server.
 
 The program is in English and Finnish.
 

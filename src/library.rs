@@ -37,8 +37,9 @@ use crate::scan_local::canonical_path;
 use crate::settings::{QualityMode, Secrets, Settings, SourceStatus};
 use crate::source_connect::{AddressPreference, NetworkWatcher, PreferenceEvent};
 use crate::stream_cache::StreamCache;
+use crate::transcode::Codec;
 use cover_pool::{CoverPool, CoverResult};
-pub use files::{Download, DownloadState};
+pub use files::{Download, DownloadFormats, DownloadState, download_name};
 pub use playlists::{PlaylistEntryRow, PlaylistRow};
 use remote::{Access, Cancel, Files};
 use scan::{ScanInput, ScanOutput};
@@ -99,7 +100,7 @@ enum Message {
     Progress(String, String),
     Scanned(Option<ScanOutput>),
     Indexed(Option<Box<View>>, u64),
-    EncoderChecked(String, Instant, Option<EncoderState>),
+    EncoderChecked(String, Codec, Instant, Option<EncoderState>),
     Tested(Option<Box<TestResult>>),
     DownloadProgress(f64),
     Downloaded(Option<crate::download::Outcome>),
@@ -128,6 +129,13 @@ struct Job {
     cancel: Arc<Cancel>,
     /// Writes something the user would miss, so quitting waits for it.
     awaited: bool,
+}
+
+/// What a scan reads. The rest of the library stays as it is.
+#[derive(Default)]
+struct ScanRequest {
+    folders: bool,
+    servers: Vec<String>,
 }
 
 type Lists<T> = HashMap<String, Arc<Vec<T>>>;
@@ -188,14 +196,16 @@ pub struct Library {
     indexing: bool,
     /// Changes with everything the view depends on; a view of an older revision is thrown away.
     revision: u64,
+    /// The servers of the running scan.
+    scanned_servers: Vec<String>,
     progress: HashMap<String, String>,
-    /// Removals the user confirmed during a scan, and a scan (with servers or not) that a switch asked for.
+    /// Removals the user confirmed during a scan, and what a switch asked to scan.
     pending_folders: Vec<String>,
     pending_sources: Vec<String>,
-    pending_scan: Option<bool>,
+    pending_scan: ScanRequest,
 
     playlists: Option<PlaylistStore>,
-    encoders: HashMap<String, Encoder>,
+    encoders: HashMap<(String, Codec), Encoder>,
     /// Sources for which the user accepted the original quality, for this session.
     originals_allowed: HashSet<String>,
     testing: bool,
@@ -275,10 +285,11 @@ impl Library {
             finishing: false,
             indexing: false,
             revision: 0,
+            scanned_servers: Vec::new(),
             progress: HashMap::new(),
             pending_folders: Vec::new(),
             pending_sources: Vec::new(),
-            pending_scan: None,
+            pending_scan: ScanRequest::default(),
             encoders: HashMap::new(),
             originals_allowed: HashSet::new(),
             testing: false,
@@ -590,7 +601,11 @@ impl Library {
         self.update_index();
         self.emit(LibraryEvent::SourcesChanged);
         if enabled && !self.local.iter().any(|t| is_in_folder(&t.path, path)) {
-            self.scan_when_possible(false); // nothing is remembered of it
+            // Nothing is remembered of it.
+            self.scan_when_possible(ScanRequest {
+                folders: true,
+                servers: Vec::new(),
+            });
         }
     }
 
@@ -607,38 +622,43 @@ impl Library {
 
     /// Reads the folders and then the servers that are switched on.
     pub fn rescan(&mut self) {
-        self.start_scan(true);
+        self.start_scan(ScanRequest {
+            folders: true,
+            servers: self.source_ids(),
+        });
     }
 
-    fn scan_when_possible(&mut self, servers: bool) {
+    fn scan_when_possible(&mut self, request: ScanRequest) {
         if self.scanning() {
-            self.pending_scan = Some(servers || self.pending_scan == Some(true));
+            self.pending_scan.folders |= request.folders;
+            self.pending_scan.servers.extend(request.servers);
         } else {
-            self.start_scan(servers);
+            self.start_scan(request);
         }
     }
 
-    fn start_scan(&mut self, include_servers: bool) {
-        let servers: Vec<String> = if include_servers {
-            let enabled = self.settings.sources.iter().filter(|s| s.enabled);
-            enabled.map(|s| s.id.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let nothing = servers.is_empty() && self.enabled_folders().next().is_none();
+    /// Skips what is switched off.
+    fn start_scan(&mut self, request: ScanRequest) {
+        let sources = self.settings.sources.iter();
+        let servers: Vec<String> = sources
+            .filter(|s| s.enabled && request.servers.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        let read_folders = request.folders && self.enabled_folders().next().is_some();
+        let nothing = servers.is_empty() && !read_folders;
         if self.scanning() || nothing {
             return;
         }
-        if include_servers {
-            self.pending_scan = None;
-        }
+        self.pending_scan.folders &= !read_folders;
+        self.pending_scan.servers.retain(|id| !servers.contains(id));
         self.scanning = true;
+        self.scanned_servers = servers.clone();
         self.progress.clear();
         let input = ScanInput {
             database: self.database(),
+            read_folders,
             folders: self.settings.folders.clone(),
             disabled_folders: self.settings.disabled_folders.clone(),
-            sources: self.source_ids(),
             servers,
         };
         let (access, reporter) = (self.access.clone(), self.reporter.clone());
@@ -659,13 +679,20 @@ impl Library {
         self.scanning = false;
         self.finishing = true;
         if let Some(output) = output {
-            self.local = Arc::new(output.local);
-            if let Some(remote) = output.remote {
-                self.remote = Arc::new(remote);
+            if let Some((local, unavailable)) = output.local {
+                self.local = Arc::new(local);
+                self.unavailable = unavailable;
+                if self.unavailable_folders() < self.enabled_folders().count() {
+                    self.settings.local_scan_time = scan::now();
+                }
             }
-            self.unavailable = output.unavailable;
-            if self.unavailable_folders() < self.enabled_folders().count() {
-                self.settings.local_scan_time = scan::now();
+            if !output.remote.is_empty() {
+                let known = Arc::make_mut(&mut self.remote);
+                for (id, tracks) in output.remote {
+                    known.retain(|t| t.source_id != id);
+                    known.extend(tracks);
+                }
+                known.sort_by(|a, b| (&a.source_id, &a.path).cmp(&(&b.source_id, &b.path)));
             }
             for (id, status) in output.statuses {
                 let known = self.settings.source_status.entry(id).or_default();
@@ -728,7 +755,10 @@ impl Library {
         self.emit(LibraryEvent::LibraryChanged);
         self.emit(LibraryEvent::ScanChanged);
         self.emit(LibraryEvent::SourcesChanged);
-        self.start_scan(false);
+        self.start_scan(ScanRequest {
+            folders: true,
+            servers: Vec::new(),
+        });
         self.apply_pending();
     }
 
@@ -742,6 +772,7 @@ impl Library {
         }
         if self.finishing {
             self.finishing = false;
+            self.scanned_servers.clear();
             self.progress.clear();
         }
         self.emit(LibraryEvent::LibraryChanged);
@@ -764,9 +795,8 @@ impl Library {
                 return;
             }
         }
-        if let Some(servers) = self.pending_scan.take() {
-            self.start_scan(servers);
-        }
+        let request = std::mem::take(&mut self.pending_scan);
+        self.start_scan(request);
     }
 
     // ---- workers
@@ -780,8 +810,8 @@ impl Library {
             }
             Message::Scanned(output) => self.scan_finished(output),
             Message::Indexed(view, revision) => self.indexed(view, revision),
-            Message::EncoderChecked(id, started, state) => {
-                self.encoder_checked(id, started, state);
+            Message::EncoderChecked(id, codec, started, state) => {
+                self.encoder_checked(id, codec, started, state);
             }
             Message::Tested(result) => {
                 self.testing = false;

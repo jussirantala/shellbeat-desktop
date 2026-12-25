@@ -24,7 +24,9 @@ use crate::audio::tests::wav;
 use crate::audio::{AudioPlayer, Feed, OutputDevice, OutputFormat, OutputStream};
 use crate::database::Database;
 use crate::i18n::Language;
-use crate::library::{DownloadState, EncoderState, Library, LibraryConfig, LibraryEvent};
+use crate::library::{
+    DownloadState, EncoderState, Library, LibraryConfig, LibraryEvent, SourceDraft,
+};
 use crate::model::{SftpSource, Track, TrackRef};
 use crate::playback::{Command, Player, PlayerLibrary, format_time};
 use crate::settings::{MemorySecrets, QualityMode, Settings, SourceStatus, new_id};
@@ -473,12 +475,14 @@ fn a_server_is_tested_trusted_edited_and_removed() {
     let status = encoder.clone();
     let ssh = TestServer::start(move |command, _| {
         let known = command.contains("-encoders");
-        let status = if known {
-            status.load(Ordering::SeqCst)
+        let (output, status) = if known {
+            (Vec::new(), status.load(Ordering::SeqCst))
+        } else if command.contains("libmp3lame") {
+            (b"an MP3".to_vec(), 0)
         } else {
-            127
+            (Vec::new(), 127)
         };
-        Some((Vec::new(), status))
+        Some((output, status))
     });
     let other = TestServer::start(|_, _| None);
     ssh.add("/music/Album/Song.wav", wav(8000, 1, 8000, |_, _| 0));
@@ -507,7 +511,9 @@ fn a_server_is_tested_trusted_edited_and_removed() {
     rig.type_in("Port", &ssh.port.to_string());
     rig.type_in("User name", USER);
     rig.type_in("Remote music folder", "/music");
+    assert!(!rig.sees("Tests with"));
     rig.type_in("Password", PASS);
+    rig.expect("Tests with the password typed above");
     let alternative = format!("127.0.0.1:{}", other.port);
     rig.type_in("Alternative address", &alternative);
 
@@ -553,6 +559,39 @@ fn a_server_is_tested_trusted_edited_and_removed() {
         rig.expect(text);
     }
     rig.expect("Data saver available");
+
+    // The same server can convert a download; the choice stays when the folder is chosen again.
+    let folder = rig.dir.path().to_owned();
+    fs::write(folder.join("Song.mp3"), "mine").unwrap();
+    fs::create_dir(folder.join("b")).unwrap();
+    let answers = [Some(folder.clone()), Some(folder.join("b"))];
+    rig.answers.borrow_mut().extend(answers);
+    let track = rig.library().all_items()[0].clone();
+    rig.pages().request(Request::Download {
+        source: track.source,
+        path: track.path,
+    });
+    rig.harness.run_steps(2);
+    rig.wait(|pages| {
+        let track = pages.library.all_items()[0].clone();
+        let formats = pages.library.download_formats(&track.source, &track.path);
+        formats.mp3.is_some()
+    });
+    rig.expect("Song.wav");
+    rig.click("Format");
+    rig.click("MP3 (160 kbps)");
+    rig.expect("Song.mp3");
+    rig.expect("The server converts the track to MP3.");
+    rig.click("Choose folder…");
+    let finished =
+        |pages: &mut Pages| pages.library.download().is_some() && !pages.library.downloading();
+    rig.wait(finished);
+    rig.expect("A file with this name already exists. Choose another folder.");
+    rig.click("Choose another folder");
+    rig.wait(|pages| pages.library.download().unwrap().state == DownloadState::Saved);
+    rig.expect("MP3 saved.");
+    assert_eq!(fs::read(folder.join("b/Song.mp3")).unwrap(), b"an MP3");
+    rig.click("Done");
     rig.harness.state_mut().shell.page = Page::Sources;
     rig.harness.run_steps(2);
 
@@ -610,6 +649,8 @@ fn a_server_is_tested_trusted_edited_and_removed() {
         rig.asked
             .borrow()
             .iter()
+            .rev()
+            .take(2)
             .all(|(request, _)| !request.folder)
     );
     test(&mut rig);
@@ -1134,6 +1175,44 @@ fn pictures() {
             path: track.path,
         });
         rig.wait(|pages| pages.library.download().is_some() && !pages.library.downloading());
+    });
+}
+
+#[test]
+fn picture_of_the_download_format() {
+    let ssh = TestServer::start(|command, _| {
+        let status = if command.contains("-encoders") {
+            0
+        } else {
+            127
+        };
+        Some((Vec::new(), status))
+    });
+    ssh.add("/music/Song.wav", wav(8000, 1, 8000, |_, _| 0));
+    picture("dialog-format", WINDOW, false, |rig| {
+        let library = rig.library();
+        library.trust_host("127.0.0.1", ssh.port, &ssh.fingerprint);
+        let draft = SourceDraft {
+            host: "127.0.0.1".into(),
+            port: ssh.port.to_string(),
+            user: USER.into(),
+            root: "/music".into(),
+            password: PASS.into(),
+            ..library.source_draft("")
+        };
+        library.save_source(&draft).unwrap();
+        rig.settle();
+        let request = Request::Download {
+            source: draft.id.clone(),
+            path: "/music/Song.wav".into(),
+        };
+        rig.pages().request(request);
+        rig.wait(move |pages| {
+            let formats = pages.library.download_formats(&draft.id, "/music/Song.wav");
+            formats.mp3.is_some()
+        });
+        rig.click("Format");
+        rig.click("MP3 (160 kbps)");
     });
 }
 

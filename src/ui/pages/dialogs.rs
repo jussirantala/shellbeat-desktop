@@ -9,15 +9,21 @@ use eframe::egui::{self, Align2, Button, Context, Id, LayerId, Order, ProgressBa
 use super::server_form::bar_height;
 use super::setup::{self, PickRequest, Picker, Removal};
 use crate::i18n::{tr, tr_args, tr_n};
-use crate::library::{DownloadState, LibraryEvent, unique_items};
+use crate::library::{DownloadState, LibraryEvent, download_name, unique_items};
 use crate::model::TrackRef;
 use crate::online::songsterr_url;
-use crate::tags::file_name;
 use crate::ui::context::{PageContext, Request};
 use crate::ui::icons::Icon;
 use crate::ui::shell::Page;
 use crate::ui::theme::{self, HIGHLIGHT, MEDIA_ROW, SECONDARY, SECONDARY_HIGHLIGHT};
 use crate::ui::widgets::{self, Art, Countdown, RowState, UndoBar};
+
+/// The track to download, and whether as an MP3 that the server makes.
+struct Wanted {
+    source: String,
+    path: String,
+    mp3: bool,
+}
 
 #[derive(Default)]
 enum Open {
@@ -32,14 +38,16 @@ enum Open {
         items: Vec<TrackRef>,
         name: NameDialog,
     },
+    /// The original or an MP3, for a track that the server can perhaps convert.
+    ChooseFormat(Wanted),
     /// The download could not be started.
     NotStarted {
-        track: (String, String),
+        track: Wanted,
         error: String,
     },
     /// The running or last download; `track` allows another try.
     Download {
-        track: Option<(String, String)>,
+        track: Option<Wanted>,
         cancelling: bool,
     },
     FindTabs {
@@ -54,7 +62,7 @@ pub struct Dialogs {
     pub picker: Picker,
     open: Open,
     /// The track that waits for a folder, and whether the picker still has to open.
-    download: Option<(String, String)>,
+    download: Option<Wanted>,
     ask_folder: bool,
     folders: VecDeque<PathBuf>,
     removing: Option<(Removal, UndoBar)>,
@@ -79,7 +87,18 @@ impl Dialogs {
                 } else if !cx.library.can_download(source, path) {
                     cx.toasts.push(tr("This track is no longer available."));
                 } else {
-                    self.choose_folder((source.clone(), path.clone()));
+                    let track = Wanted {
+                        source: source.clone(),
+                        path: path.clone(),
+                        mp3: false,
+                    };
+                    cx.library.check_mp3_encoder(source, path);
+                    let formats = cx.library.download_formats(source, path);
+                    if formats.checking || formats.mp3.is_some() {
+                        self.open = Open::ChooseFormat(track);
+                    } else {
+                        self.choose_folder(track);
+                    }
                 }
             }
             Request::ShowDownload if cx.library.download().is_some() => {
@@ -110,6 +129,7 @@ impl Dialogs {
             }
             Open::AddToPlaylist { items, failed } => add_to_playlist(ctx, cx, items, failed),
             Open::NewPlaylist { items, name } => new_playlist(ctx, cx, items, name),
+            Open::ChooseFormat(track) => self.choose_format(ctx, cx, track),
             Open::NotStarted { track, error } => self.not_started(ctx, track, error),
             Open::Download { track, cancelling } => {
                 self.download_status(ctx, cx, track, cancelling)
@@ -180,7 +200,38 @@ impl Dialogs {
 
     // ---- download
 
-    fn choose_folder(&mut self, track: (String, String)) {
+    fn choose_format(&mut self, ctx: &Context, cx: &mut PageContext, mut track: Wanted) -> Open {
+        let formats = cx.library.download_formats(&track.source, &track.path);
+        track.mp3 &= formats.mp3.is_some();
+        let (accept, cancel) = (tr("Choose folder…"), tr("Cancel"));
+        let answer = widgets::dialog(ctx, tr("Download"), accept, cancel, |ui| {
+            ui.label(download_name(&track.source, &track.path, track.mp3));
+            let mut chosen = usize::from(track.mp3);
+            let mut options = vec![formats.original.as_str()];
+            options.extend(formats.mp3.as_deref());
+            setup::without_margin(ui, |ui| {
+                widgets::combo(ui, tr("Format"), &options, &mut chosen)
+            });
+            track.mp3 = chosen == 1;
+            let text = if formats.checking {
+                "Checking whether the server can convert to MP3…"
+            } else if formats.mp3.is_some() {
+                "The server converts the track to MP3. The original stays unchanged."
+            } else {
+                "This server cannot convert this track to MP3."
+            };
+            ui.label(RichText::new(tr(text)).small().color(SECONDARY));
+            true
+        });
+        match answer {
+            None => return Open::ChooseFormat(track),
+            Some(true) => self.choose_folder(track),
+            Some(false) => {}
+        }
+        Open::Nothing
+    }
+
+    fn choose_folder(&mut self, track: Wanted) {
         self.download = Some(track);
         self.ask_folder = true;
     }
@@ -201,20 +252,24 @@ impl Dialogs {
         if let Some(folder) = self.picker.chosen()
             && let Some(track) = self.download.take()
         {
-            self.open = match cx.library.download_track(&track.0, &track.1, &folder) {
-                Ok(()) => Open::Download {
-                    track: Some(track),
-                    cancelling: false,
-                },
-                Err(error) => Open::NotStarted { track, error },
-            };
+            self.open =
+                match cx
+                    .library
+                    .download_track(&track.source, &track.path, &folder, track.mp3)
+                {
+                    Ok(()) => Open::Download {
+                        track: Some(track),
+                        cancelling: false,
+                    },
+                    Err(error) => Open::NotStarted { track, error },
+                };
         }
     }
 
-    fn not_started(&mut self, ctx: &Context, track: (String, String), error: String) -> Open {
+    fn not_started(&mut self, ctx: &Context, track: Wanted, error: String) -> Open {
         let mut again = false;
         let answer = widgets::dialog(ctx, tr("Download"), tr("Close"), "", |ui| {
-            ui.label(file_name(&track.1));
+            ui.label(download_name(&track.source, &track.path, track.mp3));
             ui.colored_label(SECONDARY_HIGHLIGHT, &error);
             again = ui.button(tr("Choose another folder")).clicked();
             true
@@ -234,7 +289,7 @@ impl Dialogs {
         &mut self,
         ctx: &Context,
         cx: &mut PageContext,
-        track: Option<(String, String)>,
+        track: Option<Wanted>,
         mut cancelling: bool,
     ) -> Open {
         let Some(download) = cx.library.download() else {
@@ -249,6 +304,8 @@ impl Dialogs {
                 DownloadState::Running(done) => {
                     let text = if cancelling {
                         "Canceling…"
+                    } else if download.mp3 {
+                        "Downloading MP3…"
                     } else {
                         "Downloading original…"
                     };
@@ -258,7 +315,12 @@ impl Dialogs {
                     cancel = ui.add_enabled(!cancelling, button).clicked();
                 }
                 DownloadState::Saved => {
-                    ui.colored_label(HIGHLIGHT, tr("Original track saved."));
+                    let text = if download.mp3 {
+                        "MP3 saved."
+                    } else {
+                        "Original track saved."
+                    };
+                    ui.colored_label(HIGHLIGHT, tr(text));
                 }
                 DownloadState::Failed(error) => {
                     ui.colored_label(SECONDARY_HIGHLIGHT, error);

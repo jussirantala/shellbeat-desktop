@@ -13,7 +13,7 @@ use crate::scan_local::decode_path;
 use crate::settings::{self, QualityMode, QueuePosition};
 use crate::stream_cache::StreamRequest;
 use crate::tags::{file_name, suffix};
-use crate::transcode::{opus_kbps_for_preset, original_small_enough};
+use crate::transcode::{Codec, opus_kbps_for_preset, original_small_enough};
 
 /// The wait of the decoder that counts as an underrun.
 const UNDERRUN_MS: u64 = 300;
@@ -119,10 +119,7 @@ impl PlayerLibrary for Library {
         {
             return original();
         }
-        if self.encoders.get(source).is_some_and(|e| e.should_retry()) {
-            return PlaybackPlan::CheckEncoder;
-        }
-        match self.encoder_state(source) {
+        match self.known_encoder(source, Codec::Opus) {
             EncoderState::Unknown | EncoderState::Checking => PlaybackPlan::CheckEncoder,
             EncoderState::Missing(reason) | EncoderState::Failed(reason) => {
                 PlaybackPlan::AskOriginal {

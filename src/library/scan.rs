@@ -23,19 +23,19 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 pub(super) struct ScanInput {
     pub database: PathBuf,
+    /// Without it the folders are not read, only the servers.
+    pub read_folders: bool,
     pub folders: Vec<String>,
     pub disabled_folders: Vec<String>,
-    /// Every source, also those that are off.
-    pub sources: Vec<String>,
     /// The sources to scan.
     pub servers: Vec<String>,
 }
 
 pub(super) struct ScanOutput {
-    pub local: Vec<Track>,
-    /// `None` when no server was scanned.
-    pub remote: Option<Vec<Track>>,
-    pub unavailable: HashSet<String>,
+    /// The tracks and the folders that cannot be read, `None` when the folders were not read.
+    pub local: Option<(Vec<Track>, HashSet<String>)>,
+    /// The tracks of each server that was read.
+    pub remote: Vec<(String, Vec<Track>)>,
     /// By source id. An `Err` text leaves the older numbers as they are.
     pub statuses: Vec<(String, Result<SourceStatus, String>)>,
 }
@@ -112,33 +112,11 @@ pub(super) fn run(
     }
 
     let cached_local = cached.remove("").unwrap_or_default();
-    let is_enabled = |folder: &&String| !input.disabled_folders.contains(folder);
-    let enabled: Vec<String> = input.folders.iter().filter(is_enabled).cloned().collect();
-    let (available, _) = check_folders(&enabled);
-    let mut local = scan_local::scan(&available, &cached_local, &cancel.flag).tracks;
-    // Rows of folders that are off or unavailable stay. Files that are gone and folders that were removed are forgotten.
-    let kept = cached_local
-        .values()
-        .filter(|t| in_any(&t.path, &input.folders) && !in_any(&t.path, &available));
-    if let Some(database) = &mut database
-        && !cancel.is_cancelled()
-    {
-        let mut rows = local.clone();
-        rows.extend(kept.clone().cloned());
-        let unchanged = rows.len() == cached_local.len()
-            && rows.iter().all(|t| cached_local.get(&t.path) == Some(t));
-        if !unchanged {
-            // The cache is a convenience: a failed write only means reading the files again.
-            let _ = database.replace_source_tracks("", &rows);
-        }
-    }
-    local.extend(
-        kept.filter(|t| in_any(&t.path, &input.disabled_folders))
-            .cloned(),
-    );
-    local.sort_by(|a, b| a.path.cmp(&b.path));
+    let local = input
+        .read_folders
+        .then(|| read_folders(input, &cached_local, &mut database, cancel));
 
-    let mut statuses = Vec::new();
+    let (mut statuses, mut remote) = (Vec::new(), Vec::new());
     for id in &input.servers {
         if cancel.is_cancelled() {
             break;
@@ -173,24 +151,51 @@ pub(super) fn run(
                     tag_bytes: scan.tag_bytes_read,
                 };
                 let lost = scan.error == Some(ScanError::ConnectionLost);
-                let rows = scan.tracks.into_iter().map(|t| (t.path.clone(), t));
-                *cached = rows.collect();
+                remote.push((id.clone(), scan.tracks));
                 if lost { Err(status.error) } else { Ok(status) }
             }),
         ));
     }
-    let remote = (!input.servers.is_empty()).then(|| {
-        let sources = input.sources.iter().filter_map(|id| cached.remove(id));
-        let mut tracks: Vec<Track> = sources.flat_map(HashMap::into_values).collect();
-        tracks.sort_by(|a, b| (&a.source_id, &a.path).cmp(&(&b.source_id, &b.path)));
-        tracks
-    });
     ScanOutput {
         local,
         remote,
-        unavailable: check_folders(&input.folders).1.into_iter().collect(),
         statuses,
     }
+}
+
+fn read_folders(
+    input: &ScanInput,
+    cached_local: &HashMap<String, Track>,
+    database: &mut Option<Database>,
+    cancel: &Cancel,
+) -> (Vec<Track>, HashSet<String>) {
+    let is_enabled = |folder: &&String| !input.disabled_folders.contains(folder);
+    let enabled: Vec<String> = input.folders.iter().filter(is_enabled).cloned().collect();
+    let (available, _) = check_folders(&enabled);
+    let mut local = scan_local::scan(&available, cached_local, &cancel.flag).tracks;
+    // Rows of folders that are off or unavailable stay. Files that are gone and folders that were removed are forgotten.
+    let kept = cached_local
+        .values()
+        .filter(|t| in_any(&t.path, &input.folders) && !in_any(&t.path, &available));
+    if let Some(database) = database
+        && !cancel.is_cancelled()
+    {
+        let mut rows = local.clone();
+        rows.extend(kept.clone().cloned());
+        let unchanged = rows.len() == cached_local.len()
+            && rows.iter().all(|t| cached_local.get(&t.path) == Some(t));
+        if !unchanged {
+            // The cache is a convenience: a failed write only means reading the files again.
+            let _ = database.replace_source_tracks("", &rows);
+        }
+    }
+    local.extend(
+        kept.filter(|t| in_any(&t.path, &input.disabled_folders))
+            .cloned(),
+    );
+    local.sort_by(|a, b| a.path.cmp(&b.path));
+    let unavailable = check_folders(&input.folders).1;
+    (local, unavailable.into_iter().collect())
 }
 
 fn scan_server(

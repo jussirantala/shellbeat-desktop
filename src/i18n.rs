@@ -115,6 +115,41 @@ const FINNISH: &[(&str, &str)] = &[
     ("%1 files could not be read", "%1 tiedostoa ei voitu lukea"),
     ("%1 kbps", "%1 kbps"),
     (
+        "Checking whether the server can convert to MP3…",
+        "Tarkistetaan, voiko palvelin muuntaa MP3-muotoon…",
+    ),
+    ("Choose folder…", "Valitse kansio…"),
+    ("Downloading MP3…", "Ladataan MP3-tiedostoa…"),
+    ("Format", "Formaatti"),
+    ("MP3 (%1 kbps)", "MP3 (%1 kbps)"),
+    ("MP3 saved.", "MP3-tiedosto tallennettu."),
+    ("Original (%1)", "Alkuperäinen (%1)"),
+    ("Original (%1, %2 kbps)", "Alkuperäinen (%1, %2 kbps)"),
+    (
+        "Tests with the passphrase typed above",
+        "Testataan yllä kirjoitetulla tunnuslauseella",
+    ),
+    (
+        "Tests with the password typed above",
+        "Testataan yllä kirjoitetulla salasanalla",
+    ),
+    (
+        "Tests with the saved passphrase",
+        "Testataan tallennetulla tunnuslauseella",
+    ),
+    (
+        "Tests with the saved password",
+        "Testataan tallennetulla salasanalla",
+    ),
+    (
+        "The server converts the track to MP3. The original stays unchanged.",
+        "Palvelin muuntaa kappaleen MP3-muotoon. Alkuperäinen tiedosto pysyy ennallaan.",
+    ),
+    (
+        "The server could not convert the track to MP3.",
+        "Palvelin ei voinut muuntaa kappaletta MP3-muotoon.",
+    ),
+    (
         "The settings could not be saved",
         "Asetuksia ei voitu tallentaa",
     ),
@@ -603,6 +638,10 @@ const FINNISH: &[(&str, &str)] = &[
     ),
     ("This playlist is empty", "Soittolista on tyhjä"),
     (
+        "This server cannot convert this track to MP3.",
+        "Tämä palvelin ei voi muuntaa tätä kappaletta MP3-muotoon.",
+    ),
+    (
         "This track has an invalid filename.",
         "Kappaleen tiedostonimi ei kelpaa.",
     ),
@@ -675,6 +714,10 @@ const FINNISH: &[(&str, &str)] = &[
         "palvelimeen ei saada yhteyttä",
     ),
     ("ffmpeg failed, status %1", "ffmpeg epäonnistui, tila %1"),
+    (
+        "ffmpeg has no MP3 encoder",
+        "ffmpegissä ei ole MP3-kooderia",
+    ),
     (
         "ffmpeg has no Opus encoder",
         "ffmpegissä ei ole Opus-kooderia",

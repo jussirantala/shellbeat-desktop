@@ -79,6 +79,10 @@ fn rig(sources: Vec<SftpSource>, tracks: &[(&str, &[Track])]) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let settings = Settings {
+        source_status: tracks
+            .iter()
+            .map(|(id, _)| (id.to_string(), SourceStatus::default()))
+            .collect(),
         sources,
         ..Default::default()
     };
@@ -307,7 +311,7 @@ fn browsing_downloads_and_playlists_follow_the_sources_that_are_on() {
     assert!(!rig.library.can_download(main_id, "/missing.mp3"));
     let missing = folder.join("missing");
     assert_eq!(
-        rig.library.download_track(main_id, first, &missing),
+        rig.library.download_track(main_id, first, &missing, false),
         Err("Choose a writable download folder.".into())
     );
     #[cfg(unix)]
@@ -316,7 +320,7 @@ fn browsing_downloads_and_playlists_follow_the_sources_that_are_on() {
         fs::create_dir(&missing).unwrap();
         fs::set_permissions(&missing, fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(
-            rig.library.download_track(main_id, first, &missing),
+            rig.library.download_track(main_id, first, &missing, false),
             Err("Choose a writable download folder.".into())
         );
     }
@@ -326,7 +330,11 @@ fn browsing_downloads_and_playlists_follow_the_sources_that_are_on() {
     assert!(!rig.library.scanning() && !rig.library.can_download(main_id, first));
     rig.settle();
     assert_eq!(rig.library.albums("").len(), 1);
-    assert!(rig.library.download_track(main_id, first, &folder).is_err());
+    assert!(
+        rig.library
+            .download_track(main_id, first, &folder, false)
+            .is_err()
+    );
     assert!(rig.library.download().is_none());
     let copy_key = rig.library.albums("")[0].key.clone();
     assert!(rig.library.tracks(&key).is_empty());
@@ -435,9 +443,12 @@ fn local_folders_are_scanned_cached_and_copied() {
     let path = canonical_path(&file).unwrap();
     assert_eq!(rig.library.track_info("", &path).unwrap().format, "WAV");
 
-    assert_eq!(rig.library.download_track("", &path, &downloads), Ok(()));
     assert_eq!(
-        rig.library.download_track("", &path, &downloads),
+        rig.library.download_track("", &path, &downloads, false),
+        Ok(())
+    );
+    assert_eq!(
+        rig.library.download_track("", &path, &downloads, false),
         Err("Another track is already downloading.".into())
     );
     rig.wait_until(|library, _| !library.downloading());
@@ -445,7 +456,9 @@ fn local_folders_are_scanned_cached_and_copied() {
     assert_eq!(download.state, DownloadState::Saved);
     let saved = downloads.join(&download.file_name);
     assert_eq!(fs::read(saved).unwrap(), content);
-    rig.library.download_track("", &path, &downloads).unwrap();
+    rig.library
+        .download_track("", &path, &downloads, false)
+        .unwrap();
     rig.wait_until(|library, _| !library.downloading());
     let state = &rig.library.download().unwrap().state;
     assert!(matches!(state, DownloadState::Failed(why) if why.contains("already exists")));
@@ -560,24 +573,48 @@ fn servers_are_checked_saved_and_forgotten() {
     fs::write(key_file_path(&data, &id).unwrap(), "not a real key").unwrap();
     let mut form = good.clone();
     form.passphrase = "one".into();
+    form.root = "/m/".into();
     assert_eq!(lib.save_source(&form), Ok(()));
-    assert!(lib.scanning());
+    let scanned = |library: &Library| {
+        library
+            .servers()
+            .iter()
+            .map(|s| s.scanning)
+            .collect::<Vec<_>>()
+    };
+    assert!(lib.scanning() && scanned(lib) == [true, false]);
     assert_eq!(
         lib.save_source(&form),
         Err("Wait for the scan to finish".into())
     );
     rig.settle();
+    let rows = rig.library.servers();
+    assert!(
+        !rows[0].error.is_empty() && rows[1].error.is_empty(),
+        "only the edited server"
+    );
+    assert_eq!(scanned(&rig.library), [false, false]);
     let stored = |rig: &Rig, kind| rig.secrets.get(&id, kind).unwrap();
     assert_eq!(stored(&rig, SecretKind::Passphrase).as_deref(), Some("one"));
     assert!(draft(&rig.library, &id).has_passphrase);
     form.passphrase.clear(); // empty keeps the stored one
+    form.name = "Another name".into();
+    let scanned_well = |rig: &mut Rig| {
+        let status = &mut rig.library.settings.source_status;
+        status.get_mut(&id).unwrap().error.clear();
+    };
     rig.library.save_source(&form).unwrap();
+    assert!(rig.library.scanning(), "the last scan failed");
     rig.settle();
+    scanned_well(&mut rig);
+    rig.library.save_source(&form).unwrap();
+    assert!(!rig.library.scanning(), "the files are the same");
+    assert_eq!(rig.library.servers()[0].name, "Another name");
     assert!(stored(&rig, SecretKind::Passphrase).is_some() && has_key(&data, &id));
     form.use_key = false;
     form.password = "two".into(); // check:allow-secret (test value)
     rig.library.save_source(&form).unwrap();
-    rig.settle();
+    assert!(!rig.library.scanning(), "only the login changed");
     assert_eq!(stored(&rig, SecretKind::Password).as_deref(), Some("two"));
     assert!(stored(&rig, SecretKind::Passphrase).is_none() && !has_key(&data, &id));
     form.password.clear();
@@ -615,8 +652,18 @@ fn servers_are_checked_saved_and_forgotten() {
 
     // Editing does not switch a server on, and removing one removes everything.
     rig.switch(&id, false);
+    scanned_well(&mut rig);
     rig.library.save_source(&form).unwrap();
     assert!(!rig.library.servers()[0].enabled && !rig.library.scanning());
+    rig.switch(&id, true);
+    assert_eq!(rig.library.servers()[0].error, "", "nothing to scan");
+    rig.switch(&id, false);
+    form.root = "/m/rock".into();
+    rig.library.save_source(&form).unwrap();
+    assert!(!rig.library.scanning());
+    rig.library.set_source_enabled(&id, true);
+    assert!(rig.library.scanning(), "it was changed while it was off");
+    rig.settle();
     rig.library.remove_source(&id);
     rig.settle();
     assert_eq!(stored(&rig, SecretKind::Password), None);
@@ -736,7 +783,9 @@ fn a_server_from_the_first_test_to_playing_and_switching_off() {
     };
     rig.wait_until(|_, events| found(events));
     let folder = rig.dir.path().to_owned();
-    rig.library.download_track(&id, path, &folder).unwrap();
+    rig.library
+        .download_track(&id, path, &folder, false)
+        .unwrap();
     rig.wait_until(|library, _| !library.downloading());
     assert_eq!(fs::read(folder.join("Song.wav")).unwrap(), song);
 
@@ -808,6 +857,156 @@ fn a_server_from_the_first_test_to_playing_and_switching_off() {
     assert!(crate::covers::FileAccess::list(&rig.library.covers.files, &id, "/music").is_none());
     assert!(rig.library.open_original(&id, path).is_none());
     assert_eq!(ssh.logins().len(), logins);
+}
+
+#[test]
+fn an_edit_scans_only_when_it_changes_what_is_found() {
+    let before = SftpSource {
+        alt_host: "vpn.example".into(),
+        ..server("Server.example")
+    };
+    let changed = |change: fn(&mut SftpSource)| {
+        let mut after = before.clone();
+        change(&mut after);
+        sources::needs_rescan(&before, &after)
+    };
+    let same: [fn(&mut SftpSource); 5] = [
+        |_| {},
+        |s| s.name = "Renamed".into(),
+        |s| s.use_key = true,
+        |s| s.host = "SERVER.example".into(),
+        |s| s.alt_port = s.port, // the main port spelled out
+    ];
+    let other: [fn(&mut SftpSource); 8] = [
+        |s| s.host = "other.example".into(),
+        |s| s.port = 2222,
+        |s| s.user = "you".into(),
+        |s| s.root = "/m/rock".into(),
+        |s| s.scan_mode = ScanMode::SftpOnly,
+        |s| s.alt_host = "other-vpn.example".into(),
+        |s| s.alt_port = 2200,
+        |s| s.alt_host.clear(),
+    ];
+    assert!(!same.into_iter().any(changed) && other.into_iter().all(changed));
+}
+
+#[test]
+fn one_new_server_leaves_the_rest_alone_and_converts_a_track() {
+    let converted = b"ID3\x03\0\0\0\0\0\0TIT2\0\0\0\x02\0\0\0A\xff\xfb\x90\0some sound";
+    let ssh = TestServer::start(move |command, _| {
+        Some(if command.contains("-encoders") {
+            (
+                Vec::new(),
+                if command.contains("libmp3lame") {
+                    0
+                } else {
+                    11
+                },
+            )
+        } else if command.contains("libmp3lame -b:a 160k") {
+            // The cover does not fit into an MP3.
+            match command.contains("attached_pic") {
+                true => (Vec::new(), 1),
+                false => (converted.to_vec(), 0),
+            }
+        } else {
+            (Vec::new(), 127)
+        })
+    });
+    ssh.add("/music/Album/Song.wav", wav(8000, 1, 8000, |_, _| 0));
+    ssh.add("/music/Album/Done.mp3", "no audio");
+    let old = server("127.0.0.1");
+    let song = track("/m/song.mp3", "Old song", "Artist", "Album", "");
+    let old_id = old.id.clone();
+    let mut rig = rig(vec![old], &[(&old_id, &[song])]);
+    let music = rig.dir.path().join("music");
+    fs::create_dir(&music).unwrap();
+    assert!(rig.library.add_folder(&music));
+    rig.settle();
+    let old_error = rig.library.servers()[0].error.clone();
+    assert!(!old_error.is_empty(), "adding a folder scans everything");
+    rig.library.settings.source_status.clear();
+    fs::write(music.join("new.wav"), wav(8000, 1, 8000, |_, _| 0)).unwrap();
+
+    let mut form = draft(&rig.library, "");
+    form.host = "127.0.0.1".into();
+    form.port = ssh.port.to_string();
+    form.user = USER.into();
+    form.root = "/music".into();
+    form.password = PASS.into();
+    let id = form.id.clone();
+    rig.library
+        .trust_host("127.0.0.1", ssh.port, &ssh.fingerprint);
+    rig.library.save_source(&form).unwrap();
+    rig.settle();
+    let rows = rig.library.servers();
+    assert_eq!((rows[0].error.as_str(), rows[1].tracks), ("", 2));
+    assert!(rig.library.is_available(&old_id, "/m/song.mp3"));
+    assert!(rig.library.local.is_empty(), "the folders were not read");
+
+    // Rows that could not be stored are not lost by the scan of another server.
+    let mut database = Database::open(&rig.library.database()).unwrap();
+    database.replace_source_tracks(&old_id, &[]).unwrap();
+    form.root = "/music/".into();
+    rig.library.save_source(&form).unwrap();
+    rig.settle();
+    assert!(rig.library.is_available(&old_id, "/m/song.mp3"));
+    form.root = "/music".into();
+    rig.library.save_source(&form).unwrap();
+    rig.settle();
+
+    // The formats of a track, and the conversion.
+    let path = "/music/Album/Song.wav";
+    let formats = rig.library.download_formats(&id, path);
+    assert!(formats.checking && formats.mp3.is_none());
+    let folder = rig.dir.path().to_owned();
+    assert_eq!(
+        rig.library.download_track(&id, path, &folder, true),
+        Err("This server cannot convert this track to MP3.".into())
+    );
+    rig.library.check_mp3_encoder(&id, path);
+    rig.wait_until(|library, _| library.codec_state(&id, Codec::Mp3) != EncoderState::Checking);
+    assert_eq!(rig.library.encoder_state(&id), EncoderState::Unknown);
+    // A failed check counts for a while.
+    let key = (id.clone(), Codec::Mp3);
+    let failed = |ago| Encoder {
+        state: EncoderState::Failed(String::new()),
+        checked_at: Instant::now()
+            .checked_sub(Duration::from_secs(ago))
+            .unwrap(),
+    };
+    rig.library.encoders.insert(key.clone(), failed(0));
+    rig.library.check_mp3_encoder(&id, path);
+    assert!(!rig.library.download_formats(&id, path).checking);
+    rig.library.encoders.insert(key, failed(31));
+    rig.library.check_mp3_encoder(&id, path);
+    assert!(rig.library.download_formats(&id, path).checking);
+    rig.wait_until(|library, _| library.codec_state(&id, Codec::Mp3) != EncoderState::Checking);
+    let logins = ssh.logins().len();
+    rig.library.check_mp3_encoder(&id, path); // known now
+    let formats = rig.library.download_formats(&id, path);
+    assert_eq!(formats.original, "Original (WAV, 128 kbps)");
+    assert_eq!(formats.mp3.as_deref(), Some("MP3 (160 kbps)"));
+    let done = rig.library.download_formats(&id, "/music/Album/Done.mp3");
+    assert!(done.mp3.is_none() && !done.checking && done.original == "Original (MP3)");
+    rig.library
+        .download_track(&id, path, &folder, true)
+        .unwrap();
+    rig.wait_until(|library, _| !library.downloading());
+    let download = rig.library.download().unwrap();
+    assert_eq!(
+        (&download.state, download.mp3),
+        (&DownloadState::Saved, true)
+    );
+    let mut expected = converted.to_vec();
+    expected[9] = 12; // the size that the server could not write
+    assert_eq!(fs::read(folder.join("Song.mp3")).unwrap(), expected);
+    assert_eq!(ssh.logins().len(), logins + 1, "one login for both runs");
+
+    // A new login only changes the next connection; what was learned about the server is asked again.
+    rig.library.save_source(&form).unwrap();
+    assert!(!rig.library.scanning());
+    assert!(rig.library.download_formats(&id, path).checking);
 }
 
 #[test]
@@ -970,6 +1169,17 @@ fn queue_positions_are_an_overlay() {
 
 #[test]
 fn a_file_name_cannot_leave_the_download_folder() {
+    for (path, name) in [
+        ("/m/It.is. a song.flac", "It.is. a song.mp3"),
+        ("/m.x/noext", "noext.mp3"),
+        ("/m/.flac", ".flac.mp3"),
+    ] {
+        assert_eq!(download_name("id", path, true), name);
+        assert_eq!(
+            download_name("id", path, false),
+            crate::tags::file_name(path)
+        );
+    }
     let mut rig = rig(Vec::new(), &[]);
     assert!(files::is_plain_name("Song: one.mp3") != cfg!(windows));
     for name in ["", ".", "..", "a/b", "a\0b", "a/"] {

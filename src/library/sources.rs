@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use jiff::{Timestamp, tz::TimeZone};
 
 use super::remote::{Access, Cancel};
-use super::{Library, LibraryEvent, Message, cached, scan};
+use super::{Library, LibraryEvent, Message, ScanRequest, cached, scan};
 use crate::database::Database;
 use crate::i18n::{tr, tr_args};
 use crate::index::is_in_folder;
@@ -16,7 +16,9 @@ use crate::scan_sftp::ffprobe_check_command;
 use crate::settings::{self, SecretKind, format_address, parse_address};
 use crate::source_connect::{alternative_port, has_alternative};
 use crate::ssh::{Auth, DEFAULT_CONNECT_TIMEOUT, SshClient, SshTarget, Status};
-use crate::transcode::{FFMPEG_MISSING_STATUS, OPUS_MISSING_STATUS, ffmpeg_check_command};
+use crate::transcode::{
+    Codec, ENCODER_MISSING_STATUS, FFMPEG_MISSING_STATUS, ffmpeg_check_command,
+};
 
 /// One failed network check must not decide the whole session.
 const ENCODER_RETRY: Duration = Duration::from_secs(30);
@@ -48,13 +50,13 @@ pub struct ServerRow {
     pub error: String,
     /// The main address presented a changed key and the alternative is used.
     pub warning: String,
-    /// Some scan is running; with an empty `progress` this server waits for its turn.
+    /// The running scan reads it; with an empty `progress` it waits for its turn.
     pub scanning: bool,
     pub progress: String,
     pub encoder: EncoderState,
 }
 
-/// Whether a server can transcode for Data saver; known for this session only. The texts say why not.
+/// Whether a server can transcode with some codec; known for this session only. The texts say why not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum EncoderState {
     #[default]
@@ -68,7 +70,7 @@ pub enum EncoderState {
 pub(super) struct Encoder {
     pub state: EncoderState,
     /// When the check started or ended.
-    checked_at: Instant,
+    pub checked_at: Instant,
 }
 
 impl Encoder {
@@ -181,7 +183,7 @@ impl Library {
             last_scan: time_text(status.time),
             error: status.error,
             warning,
-            scanning: self.scanning(),
+            scanning: self.scanned_servers.contains(&source.id),
             progress: self.progress.get(&source.id).cloned().unwrap_or_default(),
             encoder: self.encoder_state(&source.id),
         }
@@ -227,7 +229,7 @@ impl Library {
             .map_err(|error| tr_args("Key import failed: %1", &[tr(error)]))
     }
 
-    /// Stores a new or edited source and scans. The error is ready to show.
+    /// Stores a new or edited source, and scans it when the edit changes what is found there. The error is ready to show.
     pub fn save_source(&mut self, draft: &SourceDraft) -> Result<(), String> {
         if self.scanning() {
             return Err(tr("Wait for the scan to finish").to_owned());
@@ -264,17 +266,30 @@ impl Library {
             // Switched to a password: the imported key is not kept.
             let _ = settings::remove_key(&self.data_dir, &id);
         }
+        let status = self.settings.source_status.get(&id);
+        let failed = status.is_some_and(|status| !status.error.is_empty());
+        let scan = failed
+            || !self.is_indexed(&id)
+            || previous.as_ref().is_none_or(|p| needs_rescan(p, &source));
         match self.settings.sources.iter_mut().find(|s| s.id == id) {
             Some(existing) => *existing = source,
             None => self.settings.sources.push(source),
         }
         if let Some(previous) = &previous {
             self.forget_unused_pins(previous);
+            if scan && !previous.enabled {
+                self.settings.source_status.remove(&id); // scanned when it is switched on
+            }
         }
         self.save_settings();
         self.forget_connection(&id);
+        // The new login may reach covers that the old one did not.
+        self.covers.covers.retry_missing();
+        self.emit(LibraryEvent::RetryMissingCovers);
         self.emit(LibraryEvent::SourcesChanged);
-        self.rescan();
+        if scan {
+            self.scan_server(&id);
+        }
         Ok(())
     }
 
@@ -327,9 +342,22 @@ impl Library {
         self.covers.files.forget(id);
         self.update_index();
         self.emit(LibraryEvent::SourcesChanged);
-        if enabled && !self.remote.iter().any(|t| t.source_id == id) {
-            self.scan_when_possible(true); // never indexed: there is nothing to show yet
+        if enabled && !self.is_indexed(id) {
+            self.scan_server(id);
         }
+    }
+
+    /// Something of the source is known, and it was not changed since.
+    fn is_indexed(&self, id: &str) -> bool {
+        self.settings.source_status.contains_key(id)
+            && self.remote.iter().any(|t| t.source_id == id)
+    }
+
+    fn scan_server(&mut self, id: &str) {
+        self.scan_when_possible(ScanRequest {
+            folders: false,
+            servers: vec![id.to_owned()],
+        });
     }
 
     /// The pinned host key goes with the last server that uses that host and port, so that a re-installed server can be
@@ -348,7 +376,8 @@ impl Library {
         self.covers.files.forget(id);
         self.access.preference.forget(id);
         self.originals_allowed.remove(id);
-        if let Some(encoder) = self.encoders.remove(id)
+        self.encoders.remove(&(id.to_owned(), Codec::Mp3));
+        if let Some(encoder) = self.encoders.remove(&(id.to_owned(), Codec::Opus))
             && encoder.state == EncoderState::Checking
         {
             self.emit(LibraryEvent::EncoderChanged(id.to_owned())); // a waiting player asks again
@@ -397,16 +426,34 @@ impl Library {
         self.change_setting(|settings| settings.trust(host, port, fingerprint));
     }
 
-    // ---- Data saver
+    // ---- encoders
 
+    /// For Data saver.
     pub fn encoder_state(&self, source: &str) -> EncoderState {
-        let encoder = self.encoders.get(source);
+        self.codec_state(source, Codec::Opus)
+    }
+
+    pub(super) fn codec_state(&self, source: &str, codec: Codec) -> EncoderState {
+        let encoder = self.encoders.get(&(source.to_owned(), codec));
         encoder.map(|e| e.state.clone()).unwrap_or_default()
+    }
+
+    /// What is known now: a failed check does not count any more after a while.
+    pub(super) fn known_encoder(&self, source: &str, codec: Codec) -> EncoderState {
+        let encoder = self.encoders.get(&(source.to_owned(), codec));
+        if encoder.is_some_and(Encoder::should_retry) {
+            return EncoderState::Unknown;
+        }
+        self.codec_state(source, codec)
     }
 
     /// Asks the server for ffmpeg with the Opus encoder; the answer is [`LibraryEvent::EncoderChanged`].
     pub fn check_encoder(&mut self, source: &str) {
-        if self.encoder_state(source) == EncoderState::Checking
+        self.start_encoder_check(source, Codec::Opus);
+    }
+
+    pub(super) fn start_encoder_check(&mut self, source: &str, codec: Codec) {
+        if self.codec_state(source, codec) == EncoderState::Checking
             || !self.settings.is_source_enabled(source)
         {
             return;
@@ -415,24 +462,25 @@ impl Library {
         let (for_message, started) = (id.clone(), Instant::now());
         self.spawn(
             false,
-            move |cancel| check_encoder(&access, &id, cancel),
-            move |state| Message::EncoderChecked(for_message, started, state),
+            move |cancel| check_encoder(&access, &id, codec, cancel),
+            move |state| Message::EncoderChecked(for_message, codec, started, state),
         );
         let encoder = Encoder {
             state: EncoderState::Checking,
             checked_at: started,
         };
-        self.encoders.insert(source.to_owned(), encoder);
+        self.encoders.insert((source.to_owned(), codec), encoder);
         self.emit(LibraryEvent::SourcesChanged);
     }
 
     pub(super) fn encoder_checked(
         &mut self,
         id: String,
+        codec: Codec,
         started: Instant,
         state: Option<EncoderState>,
     ) {
-        let Some(encoder) = self.encoders.get_mut(&id) else {
+        let Some(encoder) = self.encoders.get_mut(&(id.clone(), codec)) else {
             return;
         };
         if encoder.checked_at != started {
@@ -440,9 +488,25 @@ impl Library {
         }
         encoder.state = state.unwrap_or(EncoderState::Failed(String::new()));
         encoder.checked_at = Instant::now();
-        self.emit(LibraryEvent::EncoderChanged(id));
-        self.emit(LibraryEvent::SourcesChanged);
+        match codec {
+            Codec::Opus => {
+                self.emit(LibraryEvent::EncoderChanged(id));
+                self.emit(LibraryEvent::SourcesChanged);
+            }
+            Codec::Mp3 => self.emit(LibraryEvent::DownloadChanged),
+        }
     }
+}
+
+/// Whether the edit changes which files are found or how they are read. The name and the login do not.
+pub(super) fn needs_rescan(previous: &SftpSource, next: &SftpSource) -> bool {
+    let read = |s: &SftpSource| {
+        let alternative =
+            has_alternative(s).then(|| (s.alt_host.to_lowercase(), alternative_port(s)));
+        let main = (s.host.to_lowercase(), s.port);
+        (main, alternative, s.user.clone(), s.root.clone())
+    };
+    read(previous) != read(next) || previous.scan_mode != next.scan_mode
 }
 
 fn time_text(unix_seconds: i64) -> String {
@@ -647,7 +711,7 @@ fn test_alternative(
     result
 }
 
-fn check_encoder(access: &Access, id: &str, cancel: &Cancel) -> EncoderState {
+fn check_encoder(access: &Access, id: &str, codec: Codec, cancel: &Cancel) -> EncoderState {
     let client = match access.connect(id, &cancel.flag) {
         Ok(connected) => connected.client,
         Err(error) => {
@@ -659,11 +723,15 @@ fn check_encoder(access: &Access, id: &str, cancel: &Cancel) -> EncoderState {
         }
     };
     cancel.watch(&client);
-    match client.exec(&ffmpeg_check_command(), b"", &mut |_| {}, &cancel.flag) {
+    match client.exec(&ffmpeg_check_command(codec), b"", &mut |_| {}, &cancel.flag) {
         Ok(0) => EncoderState::Available,
         Ok(FFMPEG_MISSING_STATUS) => EncoderState::Missing(tr("ffmpeg not found").to_owned()),
-        Ok(OPUS_MISSING_STATUS) => {
-            EncoderState::Missing(tr("ffmpeg has no Opus encoder").to_owned())
+        Ok(ENCODER_MISSING_STATUS) => {
+            let text = match codec {
+                Codec::Opus => "ffmpeg has no Opus encoder",
+                Codec::Mp3 => "ffmpeg has no MP3 encoder",
+            };
+            EncoderState::Missing(tr(text).to_owned())
         }
         Ok(status) => {
             let status = status.to_string();

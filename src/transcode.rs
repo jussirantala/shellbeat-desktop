@@ -1,4 +1,5 @@
-//! Data saver: the SFTP server transcodes a track to Ogg Opus with ffmpeg and the app streams its stdout.
+//! The SFTP server transcodes a track with ffmpeg and the app reads its stdout: Ogg Opus for Data saver, MP3 for a
+//! download.
 //! Remote commands are built here; file names are always single-quoted for the remote POSIX shell.
 
 /// Non-interactive SSH shells often lack the user's own bin directories; /usr/bin is added in case PATH is minimal.
@@ -7,8 +8,14 @@ const REMOTE_PATH_SETUP: &str =
 
 /// Exit status of [`ffmpeg_check_command`] when there is no ffmpeg.
 pub const FFMPEG_MISSING_STATUS: i32 = 10;
-/// Exit status of [`ffmpeg_check_command`] when ffmpeg has no libopus encoder.
-pub const OPUS_MISSING_STATUS: i32 = 11;
+/// Exit status of [`ffmpeg_check_command`] when ffmpeg lacks the encoder.
+pub const ENCODER_MISSING_STATUS: i32 = 11;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Opus,
+    Mp3,
+}
 
 /// A track plays as the original when its bitrate is at most this percentage of the Opus target.
 pub const ORIGINAL_PASSTHROUGH_PERCENT: u64 = 110;
@@ -18,11 +25,15 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// Exit status 0: ffmpeg with the libopus encoder exists.
-pub fn ffmpeg_check_command() -> String {
+/// Exit status 0: ffmpeg with the encoder exists.
+pub fn ffmpeg_check_command(codec: Codec) -> String {
+    let encoder = match codec {
+        Codec::Opus => "libopus",
+        Codec::Mp3 => "libmp3lame",
+    };
     format!(
         "{REMOTE_PATH_SETUP}command -v ffmpeg >/dev/null 2>&1 || exit {FFMPEG_MISSING_STATUS}; \
-         ffmpeg -hide_banner -v error -encoders 2>/dev/null | grep -q ' libopus ' || exit {OPUS_MISSING_STATUS}"
+         ffmpeg -hide_banner -v error -encoders 2>/dev/null | grep -q ' {encoder} ' || exit {ENCODER_MISSING_STATUS}"
     )
 }
 
@@ -53,6 +64,35 @@ pub fn ffmpeg_transcode_command(path: &str, start_secs: f64, kbps: u32) -> Optio
     Some(format!(
         "{REMOTE_PATH_SETUP}exec ffmpeg -nostdin -v error{start} -i {input} \
          -map 0:a:0 -vn -c:a libopus -b:a {kbps}k -f ogg -"
+    ))
+}
+
+const MP3_KBPS: [u32; 14] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+
+/// The smallest standard MP3 bitrate that is at least the original's (in bit/s, 0 = unknown), at most 320.
+pub fn mp3_kbps_for_original(bitrate_bps: u32) -> u32 {
+    let enough = |kbps: &u32| bitrate_bps > 0 && kbps * 1000 >= bitrate_bps;
+    MP3_KBPS.into_iter().find(enough).unwrap_or(320)
+}
+
+/// Writes the first audio stream of `path` as a constant bitrate MP3 with ID3v2.3 tags to stdout, with an embedded
+/// cover if `cover` is set and there is one. Tags also come from the audio stream, where Ogg keeps them. The size in the
+/// ID3 header stays 0, because ffmpeg cannot go back on a pipe. `None` for an unusable path or a non-standard bitrate.
+pub fn ffmpeg_mp3_command(path: &str, kbps: u32, cover: bool) -> Option<String> {
+    if path.is_empty() || path.contains('\0') || !MP3_KBPS.contains(&kbps) {
+        return None;
+    }
+    let input = shell_quote(&option_safe_path(path));
+    let picture = if cover {
+        "-map '0:v:0?' -c:v copy -disposition:v:0 attached_pic"
+    } else {
+        "-vn"
+    };
+    Some(format!(
+        "{REMOTE_PATH_SETUP}exec ffmpeg -nostdin -v error -i {input} -map 0:a:0 {picture} \
+         -map_metadata 0 -map_metadata 0:s:a:0 -c:a libmp3lame -b:a {kbps}k -id3v2_version 3 -write_xing 0 -f mp3 -"
     ))
 }
 
@@ -109,7 +149,40 @@ mod tests {
         for (path, kbps) in [("", 64), ("/a\0b", 64), ("/a.mp3", 0), ("/a.mp3", 513)] {
             assert_eq!(ffmpeg_transcode_command(path, 0.0, kbps), None);
         }
-        assert!(ffmpeg_check_command().contains("libopus"));
+        assert!(ffmpeg_check_command(Codec::Opus).contains("' libopus '"));
+        assert!(ffmpeg_check_command(Codec::Mp3).contains("' libmp3lame '"));
+    }
+
+    #[test]
+    fn mp3_command() {
+        let command = ffmpeg_mp3_command("/music/it's $(x) `y`.flac", 320, true).unwrap();
+        assert!(command.ends_with(
+            r"exec ffmpeg -nostdin -v error -i '/music/it'\''s $(x) `y`.flac' -map 0:a:0 -map '0:v:0?' -c:v copy -disposition:v:0 attached_pic -map_metadata 0 -map_metadata 0:s:a:0 -c:a libmp3lame -b:a 320k -id3v2_version 3 -write_xing 0 -f mp3 -"
+        ));
+        let plain = ffmpeg_mp3_command("-x.flac", 128, false).unwrap();
+        assert!(plain.contains("-i './-x.flac' -map 0:a:0 -vn -map_metadata 0"));
+        for (path, kbps) in [("", 64), ("/a\0b", 64), ("/a", 0), ("/a", 100), ("/a", 384)] {
+            assert_eq!(ffmpeg_mp3_command(path, kbps, true), None);
+        }
+    }
+
+    #[test]
+    fn mp3_bitrates() {
+        for (bps, kbps) in [
+            (0, 320),
+            (1, 32),
+            (32_000, 32),
+            (32_001, 40),
+            (128_000, 128),
+            (128_001, 160),
+            (190_500, 192),
+            (256_001, 320),
+            (320_000, 320),
+            (1_411_000, 320),
+            (u32::MAX, 320),
+        ] {
+            assert_eq!(mp3_kbps_for_original(bps), kbps, "{bps}");
+        }
     }
 
     #[test]
