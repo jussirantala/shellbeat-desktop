@@ -3,6 +3,7 @@
 
 use crate::lyrics::hex;
 use crate::online::{self, CoverLookup};
+use crate::scan_local::{decode_path, encode_name};
 use crate::settings::{read_bounded, write_atomic};
 use crate::tags::{self, ReadSeek};
 use image::RgbImage;
@@ -53,23 +54,19 @@ pub struct LocalFiles;
 impl FileAccess for LocalFiles {
     fn read(&self, source: &str, path: &str, max_bytes: u64) -> Option<Vec<u8>> {
         source.is_empty().then_some(())?;
-        read_bounded(Path::new(path), max_bytes).ok()
+        read_bounded(&decode_path(path), max_bytes).ok()
     }
 
     fn list(&self, source: &str, dir: &str) -> Option<Vec<String>> {
         source.is_empty().then_some(())?;
-        let entries = std::fs::read_dir(dir).ok()?.flatten();
+        let entries = std::fs::read_dir(decode_path(dir)).ok()?.flatten();
         let files = entries.filter(|entry| entry.path().is_file());
-        Some(
-            files
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect(),
-        )
+        Some(files.map(|entry| encode_name(&entry.file_name())).collect())
     }
 
     fn open(&self, source: &str, path: &str) -> Option<Box<dyn ReadSeek>> {
         source.is_empty().then_some(())?;
-        let file = std::fs::File::open(path).ok()?;
+        let file = std::fs::File::open(decode_path(path)).ok()?;
         Some(Box::new(std::io::BufReader::new(file)))
     }
 }

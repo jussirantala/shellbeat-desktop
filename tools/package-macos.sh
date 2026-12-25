@@ -25,7 +25,8 @@ for size in 16 32 128 256 512; do
   sips -z $double $double assets/icon.png --out "$work/icon.iconset/icon_${size}x${size}@2x.png" > /dev/null
 done
 iconutil -c icns "$work/icon.iconset" -o "$app/Contents/Resources/icon.icns"
-cp LICENSE.md "$app/Contents/Resources/"
+cp LICENSE.md licenses/FDK-AAC.txt "$app/Contents/Resources/"
+cp assets/fonts/OFL.txt "$app/Contents/Resources/SourceSans3-OFL.txt"
 sed "s/@VERSION@/$version/g" assets/Info.plist > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 

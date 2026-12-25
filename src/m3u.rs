@@ -93,11 +93,24 @@ pub fn m3u_file_name(playlist_name: &str) -> String {
             units <= 100
         })
         .collect();
-    let name = match short.trim() {
+    let name = match short.trim_end_matches(['.', ' ']).trim_start() {
         "" => "playlist",
         name => name,
     };
-    format!("{name}.m3u8")
+    let reserved = if is_device_name(name) { "_" } else { "" };
+    format!("{reserved}{name}.m3u8")
+}
+
+/// Windows opens a device for these names, whatever extension follows.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let port = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || port.is_some_and(|n| {
+            let mut digits = n.chars();
+            digits.next().is_some_and(|c| "0123456789¹²³".contains(c)) && digits.next().is_none()
+        })
 }
 
 #[cfg(test)]
@@ -157,6 +170,23 @@ mod tests {
              #EXTINF:61,T\n/m/only-title.mp3\n#EXTINF:61,X\n/m/only-artist.mp3\n"
         );
         assert_eq!(build_m3u8(&[]), "#EXTM3U\n");
+    }
+
+    #[test]
+    fn windows_device_names_and_trailing_dots() {
+        for name in [
+            "CON", "nul", "Com1", "LPT9", "COM²", "aux.old", "PRN .x", "CONIN$", "con. ",
+        ] {
+            assert!(m3u_file_name(name).starts_with('_'), "{name}");
+        }
+        assert_eq!(m3u_file_name("NUL"), "_NUL.m3u8");
+        for name in ["CONcert", "COM", "COM10", "LPTx", "a.con", "Null"] {
+            assert_eq!(m3u_file_name(name), format!("{name}.m3u8"));
+        }
+        assert_eq!(m3u_file_name("Mix... . "), "Mix.m3u8");
+        // Also when the length limit makes the end.
+        let long = format!("{} . tail", "x".repeat(98));
+        assert_eq!(m3u_file_name(&long), format!("{}.m3u8", "x".repeat(98)));
     }
 
     #[test]

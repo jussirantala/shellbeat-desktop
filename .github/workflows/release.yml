@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
-      # The codec tests encode their fixtures with ffmpeg and skip themselves without it.
+      # The codec tests encode their fixtures with ffmpeg and fail without it.
       - run: brew install ffmpeg
         if: runner.os == 'macOS'
       - run: choco install ffmpeg --no-progress -y
@@ -75,7 +75,8 @@ jobs:
           $name = "Shellbeat-$version-windows-x64"
           New-Item -ItemType Directory "dist/$name" | Out-Null
           Copy-Item target/release/shellbeat.exe "dist/$name/Shellbeat.exe"
-          Copy-Item LICENSE.md, README.md "dist/$name/"
+          Copy-Item LICENSE.md, README.md, licenses/FDK-AAC.txt "dist/$name/"
+          Copy-Item assets/fonts/OFL.txt "dist/$name/SourceSans3-OFL.txt"
           Compress-Archive "dist/$name" "dist/$name.zip"
           Remove-Item -Recurse "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

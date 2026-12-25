@@ -4,7 +4,8 @@
 //! shell command.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use serde_json::Value;
 
@@ -17,6 +18,8 @@ use crate::transcode::option_safe_path;
 
 const MAX_FILES: usize = 200_000;
 const MAX_DEPTH: usize = 24;
+/// Files read at the same time: most of the time goes to waiting for answers.
+const READERS: usize = 8;
 const MAX_PROBE_LINE: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,10 +90,17 @@ pub fn scan(
     cancel: &AtomicBool,
 ) -> Result<SftpScan, ScanError> {
     let cancelled = || cancel.load(Ordering::Relaxed);
-    client
-        .open_sftp()
-        .map_err(|e| ScanError::CannotOpenSftp(e.message))?;
-    let listing = list_music(client, &source.root, progress, cancel)?;
+    let listing = client.with_cancel(cancel, |client| {
+        if let Err(error) = client.open_sftp() {
+            return Err(ScanError::CannotOpenSftp(error.message));
+        }
+        let limits = (MAX_FILES, MAX_DEPTH);
+        list_music(client, &source.root, limits, progress, cancel)
+    });
+    if cancelled() {
+        return Err(ScanError::Cancelled);
+    }
+    let listing = listing?;
     let files_found = listing.files.len();
 
     let mut tracks = Vec::new();
@@ -107,14 +117,16 @@ pub fn scan(
         }
     }
     let total = todo.len();
-    let finish = |tracks: &mut Vec<Track>, file: &Track, mut track: Track| {
-        track.source_id.clone_from(&source.id);
-        track.path.clone_from(&file.path);
-        track.size = file.size;
-        track.mtime = file.mtime;
-        tracks.push(track);
+    let finish = |file: Track, track: Track| Track {
+        source_id: source.id.clone(),
+        path: file.path,
+        size: file.size,
+        mtime: file.mtime,
+        ..track
     };
 
+    // Probed files whose artists may be several values that ffprobe joined, or one name with a ";" in it.
+    let mut unsure = HashMap::new();
     let mut from_server = 0;
     let mut error = None;
     if source.scan_mode == ScanMode::Auto && total > 0 {
@@ -128,7 +140,12 @@ pub fn scan(
                 let Some(file) = sent.get(&track.path).and_then(|path| todo.remove(path)) else {
                     return;
                 };
-                finish(&mut tracks, &file, track);
+                let track = finish(file, track);
+                if track.artist.contains(';') || track.album_artist.contains(';') {
+                    unsure.insert(track.path.clone(), track);
+                } else {
+                    tracks.push(track);
+                }
                 from_server += 1;
                 if from_server % 25 == 0 {
                     progress(ScanProgress::Server {
@@ -171,30 +188,42 @@ pub fn scan(
     let mut failed = 0;
     let mut tag_bytes_read = 0;
     if error.is_none() {
-        let rest: Vec<String> = todo.keys().cloned().collect();
-        for (index, path) in rest.iter().enumerate() {
-            if cancelled() {
-                break;
-            }
-            if index % 10 == 0 {
+        let rest: Vec<String> = todo.keys().chain(unsure.keys()).cloned().collect();
+        let mut done = 0;
+        read_tags(client, &rest, cancel, |path, read, bytes| {
+            if done % 10 == 0 {
                 progress(ScanProgress::Sftp {
-                    done: index + 1,
+                    done: done + 1,
                     total: rest.len(),
                 });
             }
-            let Ok(remote) = client.open_file(path) else {
+            done += 1;
+            tag_bytes_read += bytes;
+            let Some(read) = read else {
                 failed += 1;
-                continue;
+                return;
             };
-            let mut reader = RemoteReader::new(remote);
-            let track = tags::read_track(&mut reader, path);
-            tag_bytes_read += reader.bytes_transferred();
-            if let Some(file) = todo.remove(path) {
-                finish(&mut tracks, &file, track);
+            if let Some(mut track) = unsure.remove(path) {
+                if !read.artist.is_empty() {
+                    track.artist = read.artist;
+                    track.artist_values = read.artist_values;
+                }
+                if !read.album_artist.is_empty() {
+                    track.album_artist = read.album_artist;
+                    track.album_artist_values = read.album_artist_values;
+                }
+                tracks.push(track);
+            } else if let Some(file) = todo.remove(path) {
+                tracks.push(finish(file, read));
                 from_sftp += 1;
             }
-        }
+        });
     }
+    // The next scan reads these again.
+    tracks.extend(unsure.into_values().map(|track| Track {
+        has_audio_properties: false,
+        ..track
+    }));
 
     // What was not read keeps its old row; what is gone from a completely listed folder tree loses it.
     let settled: HashSet<String> = tracks.iter().map(|t| t.path.clone()).collect();
@@ -223,6 +252,43 @@ pub fn scan(
     })
 }
 
+/// Reads the tags of the files over SFTP. `on_read` gets the path, the tags unless the file could not be read, and the
+/// number of bytes transferred.
+fn read_tags(
+    client: &SshClient,
+    paths: &[String],
+    cancel: &AtomicBool,
+    mut on_read: impl FnMut(&str, Option<Track>, u64),
+) {
+    let next = AtomicUsize::new(0);
+    let (sender, results) = mpsc::channel();
+    client.with_cancel(cancel, |client| {
+        std::thread::scope(|scope| {
+            for _ in 0..READERS.min(paths.len()) {
+                let (sender, next) = (sender.clone(), &next);
+                scope.spawn(move || {
+                    while !cancel.load(Ordering::Relaxed)
+                        && let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let (mut track, mut bytes) = (None, 0);
+                        if let Ok(file) = client.open_file(path) {
+                            let mut reader = RemoteReader::new(file);
+                            let read = tags::read_track(&mut reader, path);
+                            bytes = reader.bytes_transferred();
+                            track = (!reader.failed()).then_some(read);
+                        }
+                        let _ = sender.send((path, track, bytes));
+                    }
+                });
+            }
+            drop(sender);
+            for (path, track, bytes) in results {
+                on_read(path, track, bytes);
+            }
+        });
+    });
+}
+
 struct Listing {
     /// Only path, size and mtime are set.
     files: Vec<Track>,
@@ -233,6 +299,7 @@ struct Listing {
 fn list_music(
     client: &SshClient,
     root: &str,
+    (max_files, max_depth): (usize, usize),
     progress: &dyn Fn(ScanProgress),
     cancel: &AtomicBool,
 ) -> Result<Listing, ScanError> {
@@ -260,13 +327,13 @@ fn list_music(
         for entry in entries {
             let path = join_path(&folder, &entry.name);
             if entry.is_dir {
-                if depth < MAX_DEPTH {
+                if depth < max_depth {
                     pending.push((path, depth + 1));
                 } else {
                     complete = false;
                 }
             } else if tags::is_music_file_name(&entry.name) {
-                if files.len() >= MAX_FILES {
+                if files.len() >= max_files {
                     complete = false;
                     continue;
                 }
@@ -489,7 +556,7 @@ mod tests {
             r#"{"format":{"filename":"/m/c.mp3","tags":{"MusicBrainz Artist Id":"not an id"}}}"#,
         );
         assert!(t.artist_mbids.is_empty() && t.release_mbid.is_empty());
-        // A name may contain ";" too, so a probed credit is never split.
+        // A name may contain ";" too, so a probed credit is not split without a look at the file.
         let t = parse(r#"{"format":{"filename":"/m/d.flac","tags":{"ARTIST":"Alice;Bob"}}}"#);
         assert!(t.artist == "Alice;Bob" && t.artist_values.is_empty());
         let command = ffprobe_scan_command();
@@ -638,6 +705,135 @@ mod tests {
             let scan = setup.scan(&|_| {}).unwrap();
             assert_eq!(paths(&scan, "tag"), ["/music/-a.mp3"]);
             assert_eq!(scan.mode, ScanSource::Sftp);
+        }
+    }
+
+    fn flac(comments: &[&str]) -> Vec<u8> {
+        let mut block = [&[0; 4][..], &(comments.len() as u32).to_le_bytes()].concat();
+        for comment in comments {
+            block.extend((comment.len() as u32).to_le_bytes());
+            block.extend(comment.bytes());
+        }
+        let length = block.len() as u8;
+        [&b"fLaC\x84\0\0"[..], &[length], &block, &[0; 9000]].concat()
+    }
+
+    #[test]
+    fn only_real_lists_of_joined_artists_are_split() {
+        let setup = Setup::new(|command, stdin| {
+            if command == ffprobe_check_command() {
+                return Some((Vec::new(), 0));
+            }
+            let mut output = String::new();
+            for path in String::from_utf8_lossy(stdin).split_terminator('\0') {
+                let artist = if path.contains("plain") {
+                    "Solo"
+                } else {
+                    "A;B"
+                };
+                output += &format!(
+                    r#"{{"format":{{"filename":"{path}","tags":{{"title":"probed","artist":"{artist}","album_artist":"C;D"}}}}}}"#
+                );
+                output += "\n";
+            }
+            Some((
+                output
+                    .replace(r#""Solo","album_artist":"C;D""#, r#""Solo""#)
+                    .into_bytes(),
+                0,
+            ))
+        });
+        let list = flac(&["ARTIST=A", "ARTIST=B", "ALBUMARTIST=C;D"]);
+        setup.server.add("/music/list.flac", list);
+        let name = flac(&["ARTIST=A;B", "ALBUMARTIST=C", "ALBUMARTIST=D"]);
+        setup.server.add("/music/name.flac", name);
+        setup.server.add("/music/plain.flac", vec![0; 200_000]);
+        // The reader finds no tags here: what ffprobe said stays.
+        setup.server.add("/music/untagged.flac", "x");
+        let scan = setup.scan(&|_| {}).unwrap();
+        assert_eq!((scan.mode, scan.error.clone()), (ScanSource::Server, None));
+        let artists = |name: &str| {
+            let path = format!("/music/{name}.flac");
+            let track = scan.tracks.iter().find(|t| t.path == path).unwrap();
+            assert!(track.title == "probed" && track.has_audio_properties);
+            let values = (track.artist_values.len(), track.album_artist_values.len());
+            (&*track.artist, &*track.album_artist, values)
+        };
+        assert_eq!(artists("list"), ("A, B", "C;D", (2, 0)));
+        assert_eq!(artists("name"), ("A;B", "C, D", (0, 2)));
+        assert_eq!(artists("plain"), ("Solo", "", (0, 0)));
+        assert_eq!(artists("untagged"), ("A;B", "C;D", (0, 0)));
+        // The file without a ";" was not opened.
+        assert!(scan.tag_bytes_read < 20_000, "{}", scan.tag_bytes_read);
+
+        // A file that is gone by then keeps the probed text and is read again by the next scan.
+        setup.server.shared.unreadable.store(true, Ordering::SeqCst);
+        let scan = setup.scan(&|_| {}).unwrap();
+        assert_eq!(scan.error, Some(ScanError::FilesUnreadable(3)));
+        let again = scan.tracks.iter().filter(|t| !t.has_audio_properties);
+        assert_eq!((scan.tracks.len(), again.count()), (4, 3));
+    }
+
+    #[test]
+    fn files_that_break_off_are_not_stored_as_untagged() {
+        let mut setup = Setup::new(|_, _| Some((Vec::new(), 1)));
+        setup.server.add("/music/a.mp3", tagged("tag"));
+        setup.cache("/music/a.mp3", 1);
+        setup.server.shared.unreadable.store(true, Ordering::SeqCst);
+        let scan = setup.scan(&|_| {}).unwrap();
+        assert_eq!(paths(&scan, "cached"), ["/music/a.mp3"]);
+        assert_eq!(scan.error, Some(ScanError::FilesUnreadable(1)));
+    }
+
+    #[test]
+    fn listing_limits() {
+        let setup = Setup::new(probe);
+        for path in ["/music/1.mp3", "/music/a/2.mp3", "/music/a/b/3.mp3"] {
+            setup.server.add(path, "x");
+        }
+        let client = setup.server.connect();
+        let go = AtomicBool::new(false);
+        let list = |limits| {
+            let listing = list_music(&client, "/music", limits, &|_| {}, &go).unwrap();
+            (listing.files.len(), listing.complete)
+        };
+        assert_eq!(list((3, 2)), (3, true));
+        assert_eq!(list((3, 1)), (2, false));
+        assert_eq!(list((2, 2)), (2, false));
+        assert_eq!((MAX_FILES, MAX_DEPTH), (200_000, 24));
+    }
+
+    #[test]
+    fn cancelling_ends_a_scan_of_a_stalled_server() {
+        // The server stops at the first folder, then at the first file.
+        for stall_at_file in [false, true] {
+            let setup = Setup::new(|_, _| Some((Vec::new(), 1)));
+            setup.server.add("/music/a.mp3", tagged("tag"));
+            let mut client = setup.server.connect();
+            client.open_sftp().unwrap();
+            let cancel = AtomicBool::new(false);
+            let stalled = &setup.server.shared.stalled;
+            stalled.store(!stall_at_file, Ordering::SeqCst);
+            let progress = |step| {
+                if stall_at_file && matches!(step, ScanProgress::Listing { .. }) {
+                    stalled.store(true, Ordering::SeqCst);
+                }
+            };
+            let (source, context, cached) = (&setup.source, &setup.context, &setup.cached);
+            let result = std::thread::scope(|threads| {
+                let scan = threads
+                    .spawn(|| scan(&mut client, source, context, cached, &progress, &cancel));
+                while setup.server.shared.waiting.load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                let start = std::time::Instant::now();
+                cancel.store(true, Ordering::Relaxed);
+                let result = scan.join().unwrap();
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                result
+            });
+            let error = result.map_or_else(Some, |scan| scan.error);
+            assert_eq!(error, Some(ScanError::Cancelled));
         }
     }
 

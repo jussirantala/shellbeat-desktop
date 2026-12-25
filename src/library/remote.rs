@@ -245,6 +245,7 @@ impl Files {
         let mut session = lock(&slot);
         if let Some((client, used)) = &mut session.client
             && used.elapsed() <= SESSION_IDLE
+            && client.is_open()
         {
             *used = Instant::now();
             return Some(client.clone());
@@ -257,13 +258,12 @@ impl Files {
             return None;
         }
         let client = self.access.connect(source, &self.cancel.flag);
-        let client = client
-            .ok()
-            .map(|c| c.client)
-            .filter(|c| c.open_sftp().is_ok());
+        let client = client.ok().map(|c| c.client).filter(|client| {
+            self.cancel.watch(client);
+            client.open_sftp().is_ok()
+        });
         match client {
             Some(client) => {
-                self.cancel.watch(&client);
                 session.failed_at = None;
                 session.client = Some((client.clone(), Instant::now()));
                 Some(client)

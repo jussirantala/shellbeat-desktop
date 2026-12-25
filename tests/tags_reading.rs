@@ -308,7 +308,8 @@ fn flac_tags_and_properties() {
     assert!(track.title == "g" && track.artist.is_empty() && track.year == 0);
     let mut block = vorbis(&["TITLE=X"]);
     block[8..12].copy_from_slice(&le32(0x7fff_ffff));
-    assert_eq!(read("h.flac", &flac(&block)).title, "h");
+    // A wrong count does not hide the comments that are there.
+    assert_eq!(read("h.flac", &flac(&block)).title, "X");
 }
 
 #[test]
@@ -799,10 +800,214 @@ fn only_the_head_and_tail_of_a_file_are_read() {
 
     let (track, bytes) = count("a.mp3", &audio);
     assert!(track.title == "a" && bytes < 8 * 1024);
-    // An Ogg file without a last page is the one case that searches; it stops at the read budget.
+    // An Ogg file without a last page is searched only a little.
     let comments = vorbis(&["TITLE=Title"]);
     let (_, bytes) = count("a.opus", &cat(&[&opus(&comments), &audio]));
-    assert!(bytes < 5 * 1024 * 1024, "{bytes} bytes read");
+    assert!(bytes <= 64 * 1024 + 1024, "{bytes} bytes read");
+
+    // A picture that is only a link is passed over; the ones after the first usable one are not read.
+    let link = cat(&[&be32(3), &be32(3), b"-->", &[0; 20], &be32(4), b"http"]);
+    let usable = flac_picture(&[7; 1000]);
+    let file = cat(&[
+        b"fLaC",
+        &flac_block(0, &stream_info(44_100, 0)),
+        &flac_block(6, &link),
+        &flac_block(6, &usable),
+        &flac_block(6, &flac_picture(&picture)),
+        &flac_block(0x84, &vorbis(&[])),
+    ]);
+    let mut reader = Counting {
+        data: Cursor::new(file),
+        bytes: 0,
+    };
+    let found = embedded_picture(&mut reader, "a.flac");
+    assert_eq!(found, Some(vec![7; 1000]));
+    assert!(reader.bytes < 8 * 1024, "{} bytes read", reader.bytes);
+}
+
+/// Text in the wrong encoding is shown as well as possible.
+#[test]
+fn invalid_text_is_not_dropped() {
+    let title = |encoding, text: &[u8]| {
+        let track = read("file.mp3", &id3(4, &[frame_v4("TIT2", encoding, text)]));
+        track.title
+    };
+    assert_eq!(title(3, b"Caf\xe9"), "Café"); // Latin-1 marked as UTF-8
+    assert_eq!(title(3, b"\xc3\xa4iti\xff"), "äiti\u{fffd}");
+    assert_eq!(title(1, b"Z\0e\0"), "Ze"); // no byte order mark
+    assert_eq!(title(1, b"\xfe\xff\0Z\0e\0"), "Ze"); // half a unit too much
+    assert_eq!(title(1, b"\xff\xfeZ\0\0\xd8"), "Z\u{fffd}"); // half a surrogate pair
+    assert_eq!(title(9, b"Odd"), "Odd");
+
+    let mut comments = vorbis(&["TITLE=Caf~", "ARTIST=\u{e4}~"]);
+    for byte in &mut comments {
+        if *byte == b'~' {
+            *byte = 0xe9;
+        }
+    }
+    for track in [
+        read("a.flac", &flac(&comments)),
+        read("a.opus", &opus(&comments)),
+    ] {
+        assert_eq!((&*track.title, &*track.artist), ("Café", "ä\u{fffd}"));
+    }
+    let mut file = mp4(&mp4_text(b"\xa9nam", "Caf~"), true);
+    let at = file.iter().position(|byte| *byte == b'~').unwrap();
+    file[at] = 0xe9;
+    assert_eq!(read("a.m4a", &file).title, "Café");
+}
+
+#[test]
+fn damaged_comments_keep_what_came_before() {
+    let mut comments = vorbis(&["TITLE=Kept", "ARTIST=Lost"]);
+    let at = comments.len() - "ARTIST=Lost".len() - 4;
+    comments[at..at + 4].copy_from_slice(&le32(0x7fff_ffff));
+    let file = cat(&[
+        b"fLaC",
+        &flac_block(0, &stream_info(44_100, 44_100 * 200)),
+        &flac_block(0x84, &comments),
+    ]);
+    let track = read("a.flac", &file);
+    assert_eq!((&*track.title, &*track.artist), ("Kept", ""));
+    assert_eq!((track.sample_rate, track.duration_secs), (44_100, 200));
+    assert!(track.lossless);
+    // The file ends inside the comments.
+    assert_eq!(read("a.flac", &file[..file.len() - 5]).title, "Kept");
+
+    let track = read("a.opus", &opus(&comments));
+    assert_eq!((&*track.title, track.duration_secs), ("Kept", 90));
+    let track = read("a.ogg", &vorbis_ogg(&comments));
+    assert_eq!((&*track.title, track.duration_secs), ("Kept", 61));
+    assert_eq!(track.sample_rate, 44_100);
+    // The page after the first part of a long comment packet is gone.
+    let long = vorbis(&["TITLE=Kept", &format!("COMMENT={}", "x".repeat(700))]);
+    let mut file = opus(&long);
+    let first = 47; // the page with the header
+    file[first + 26] = 2;
+    file.drain(first + 27 + 2..first + 27 + 3);
+    assert_eq!(read("a.opus", &file).title, "Kept");
+}
+
+#[test]
+fn opus_with_any_mapping_family() {
+    for family in [1, 2, 3, 255] {
+        let mut head = cat(&[b"OpusHead\x01\x04\x38\x01", &le32(48_000), &[0, 0, family]]);
+        head.extend([4, 0, 0, 1, 2, 3]);
+        let file = cat(&[
+            &ogg_page(&head, 2, 0, 0),
+            &ogg_page(&cat(&[b"OpusTags", &vorbis(&["TITLE=Room"])]), 0, 1, 0),
+            &ogg_page(&[0x22; 20], 4, 2, 48_000 * 90 + 312),
+        ]);
+        let track = read("a.opus", &file);
+        assert_eq!((&*track.title, track.duration_secs), ("Room", 90));
+    }
+}
+
+fn unsynchronise(bytes: &[u8]) -> Vec<u8> {
+    let after = |&byte: &u8| {
+        if byte == 0xff {
+            vec![byte, 0]
+        } else {
+            vec![byte]
+        }
+    };
+    bytes.iter().flat_map(after).collect()
+}
+
+fn deflate(bytes: &[u8]) -> Vec<u8> {
+    let mut plain = flate2::read::ZlibEncoder::new(bytes, Default::default());
+    let mut packed = Vec::new();
+    plain.read_to_end(&mut packed).unwrap();
+    packed
+}
+
+#[test]
+fn transformed_id3_frames() {
+    let image = b"\xff\xd8\xff\0\xff\xe0 image \xff";
+    let apic = cat(&[b"\0image/jpeg\0\x03cover\0", image]);
+    let wide = cat(&[&[1], &utf16("Wide ÿ")]);
+    let raw_v3 = |id: &str, body: &[u8]| cat(&[id.as_bytes(), &be32(body.len()), &[0, 0], body]);
+    let check = |file: &[u8]| {
+        assert_eq!(read("a.mp3", file).title, "Wide ÿ");
+        assert_eq!(picture("a.mp3", file).as_deref(), Some(&image[..]));
+    };
+
+    // ID3v2.3: the whole tag is unsynchronised and the frame sizes do not count the added bytes.
+    let body = [raw_v3("APIC", &apic), raw_v3("TIT2", &wide)].concat();
+    let mut file = id3(3, &[unsynchronise(&body)]);
+    file[5] = 0x80;
+    check(&file);
+
+    // ID3v2.4: each frame by itself, with or without the flag in its own header.
+    for (tag_flag, frame_flag) in [(0x80, 0), (0, 2), (0x80, 2)] {
+        let frame = |id: &str, body: &[u8]| {
+            let body = unsynchronise(body);
+            let size = sync_safe(body.len());
+            cat(&[id.as_bytes(), &size, &[0, frame_flag], &body])
+        };
+        let mut file = id3(4, &[frame("APIC", &apic), frame("TIT2", &wide)]);
+        file[5] = tag_flag;
+        check(&file);
+    }
+
+    // Compressed, in v2.4 also grouped and unsynchronised.
+    let packed = |id: &str, body: &[u8]| {
+        let content = cat(&[&be32(body.len()), &deflate(body)]);
+        cat(&[id.as_bytes(), &be32(content.len()), &[0, 0x80], &content])
+    };
+    check(&id3(3, &[packed("APIC", &apic), packed("TIT2", &wide)]));
+    let packed = |id: &str, body: &[u8]| {
+        let content = cat(&[&[1], &sync_safe(body.len()), &deflate(body)]);
+        let content = unsynchronise(&content);
+        let size = sync_safe(content.len());
+        cat(&[id.as_bytes(), &size, &[0, 0x4b], &content])
+    };
+    check(&id3(4, &[packed("APIC", &apic), packed("TIT2", &wide)]));
+    // An encrypted frame is passed over, and a bomb stops at the size limit.
+    let mut encrypted = frame_v4("TIT2", 3, b"secret");
+    encrypted[9] = 4;
+    let bomb = packed("TALB", &vec![b'x'; 20_000_000]);
+    let track = read(
+        "a.mp3",
+        &id3(4, &[encrypted, bomb, frame_v4("TPE1", 3, b"Band")]),
+    );
+    assert_eq!((&*track.title, &*track.artist), ("a", "Band"));
+    assert!(track.album.len() <= 4 * 1024 * 1024);
+
+    // ID3v2.2 has shorter frame headers and other names.
+    let frame = |id: &str, body: &[u8]| cat(&[id.as_bytes(), &be32(body.len())[1..], body]);
+    let frames = [
+        frame("PIC", &cat(&[b"\0JPG\x03cover\0", image])),
+        frame("TT2", &wide),
+        frame("TP1", b"\0Band\0"),
+        frame("TP2", b"\0Various"),
+        frame("TAL", b"\0Disc"),
+        frame("TYE", b"\x001998"),
+        frame("TRK", b"\x003/12"),
+        frame(
+            "TXX",
+            format!("\0MusicBrainz Album Id\0{RELEASE}").as_bytes(),
+        ),
+        frame("ULT", b"\0engabout\0Words"),
+    ];
+    let mut unsynchronised = id3(2, &[unsynchronise(&frames.concat())]);
+    unsynchronised[5] = 0x80;
+    for file in [id3(2, &frames), unsynchronised] {
+        check(&file);
+        let track = read("a.mp3", &file);
+        assert_eq!((&*track.artist, &*track.album_artist), ("Band", "Various"));
+        assert_eq!((&*track.album, track.year, track.number), ("Disc", 1998, 3));
+        assert_eq!(track.release_mbid, RELEASE);
+        assert_eq!(lyrics("a.mp3", &file).as_deref(), Some("Words"));
+    }
+}
+
+#[test]
+fn several_artists_of_an_mp4_item() {
+    let artists = cat(&[&mp4_data(b"Alice"), &mp4_data("Bob;C".as_bytes())]);
+    let track = read("a.m4a", &mp4(&mp4_box(b"\xa9ART", &artists), true));
+    assert_eq!(track.artist_values, ["Alice", "Bob;C"]);
+    assert_eq!(track.artist, "Alice, Bob;C");
 }
 
 /// Real encoder output; skipped when ffmpeg is missing.

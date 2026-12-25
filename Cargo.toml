@@ -16,27 +16,36 @@ name = "shellbeat"
 path = "src/main.rs"
 
 [dependencies]
+# The ciphers of traditional PEM private keys, which russh reads only with AES-128 and RSA.
+aes = "0.9"
+cbc = "0.2"
 cpal = "0.18"
+data-encoding = "2"
+des = "0.9"
 directories = "6"
 eframe = { version = "0.38", features = ["persistence"] }
 fdk-aac-sys = "0.5"
+flate2 = "1"
 fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
+if-addrs = "0.16"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 jiff = "1"
 keyring = "4"
-lofty = "0.26"
 opusic-sys = "0.7"
+md5 = "0.8"
 regex = "1"
 # Only for its features: macOS ssh-keygen encrypts PKCS#8 keys with SHA-1, old OpenSSL with 3DES.
 pkcs8 = { version = "0.11", features = ["3des", "sha1-insecure"] }
 rfd = "0.18"
 rubato = "5"
 rusqlite = { version = "0.44", features = ["bundled"] }
-russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "hash-sha1"] }
 russh-sftp = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
+# Only for its feature: ssh-keygen can encrypt keys with 3DES.
+ssh-key = { version = "0.7", default-features = false, features = ["tdes"] }
 symphonia = { version = "0.6", features = ["all"] }
 sys-locale = "0.3"
 tempfile = "3"
@@ -62,8 +71,11 @@ objc2-media-player = "0.3"
 windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
 
 [dev-dependencies]
+argon2 = "0.6"
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
 egui_system_font_provider = "0.38"
+hmac = "0.13"
+sha2 = "0.11"
 
 [profile.release]
 lto = "thin"

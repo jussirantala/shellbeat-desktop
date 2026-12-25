@@ -4,7 +4,7 @@
 //! Host keys: the alternative address is accepted only when it presents the key pinned for the main address. With no
 //! pin on the main address it is not used at all. A key nobody has seen is never trusted automatically.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -357,25 +357,48 @@ impl AddressPreference {
     }
 }
 
-/// Notices network changes by the local addresses that internet traffic would leave from. Call `check` every few
-/// seconds.
+/// Notices network changes: another address for internet traffic, or an interface (such as a VPN) that comes or goes.
+/// Call `check` every few seconds.
 pub struct NetworkWatcher {
-    local: [Option<IpAddr>; 2],
+    network: Network,
+}
+
+#[derive(Default, PartialEq)]
+struct Network {
+    routes: [Option<IpAddr>; 2],
+    interfaces: BTreeSet<IpAddr>,
+}
+
+impl Network {
+    fn now() -> Self {
+        // Link-local addresses come and go by themselves and lead to no server.
+        let interfaces = if_addrs::get_if_addrs().unwrap_or_default().into_iter();
+        Self {
+            routes: local_addresses(),
+            interfaces: interfaces
+                .filter(|interface| !interface.is_loopback() && !interface.is_link_local())
+                .map(|interface| interface.ip())
+                .collect(),
+        }
+    }
 }
 
 impl NetworkWatcher {
     #[allow(clippy::new_without_default)] // it reads the network state
     pub fn new() -> Self {
         Self {
-            local: local_addresses(),
+            network: Network::now(),
         }
     }
 
     /// Forgets the address preferences when the network changed since the last call.
     pub fn check(&mut self, preference: &AddressPreference) {
-        let now = local_addresses();
-        if now != self.local {
-            self.local = now;
+        self.update(Network::now(), preference);
+    }
+
+    fn update(&mut self, network: Network, preference: &AddressPreference) {
+        if network != self.network {
+            self.network = network;
             preference.network_changed();
         }
     }
@@ -579,13 +602,40 @@ mod tests {
         preference.network_changed();
         assert_eq!(preference.preferred("one"), Main);
         assert_eq!(preference.preferred("two"), Main);
-        let mut watcher = NetworkWatcher {
-            local: [None, None],
+    }
+
+    #[test]
+    fn a_vpn_that_leaves_the_default_route_alone_is_noticed() {
+        let preference = preference();
+        let lan: IpAddr = [192, 0, 2, 7].into();
+        let vpn: IpAddr = [198, 51, 100, 7].into();
+        let network = |interfaces: &[IpAddr]| Network {
+            routes: [Some(lan), None],
+            interfaces: interfaces.iter().copied().collect(),
         };
-        preference.worked("one", Alternative, false);
-        watcher.check(&preference);
-        let changed = local_addresses() != [None, None];
-        assert_eq!(preference.preferred("one") == Main, changed);
+        let mut watcher = NetworkWatcher {
+            network: network(&[lan]),
+        };
+        for (interfaces, forgotten) in [
+            (&[lan][..], false),
+            (&[lan, vpn], true),
+            (&[vpn, lan], false),
+            (&[lan], true),
+        ] {
+            preference.worked("one", Alternative, false);
+            watcher.update(network(interfaces), &preference);
+            assert_eq!(preference.preferred("one") == Main, forgotten);
+        }
+        // The real network has every route's address on some interface.
+        let now = Network::now();
+        for route in now
+            .routes
+            .into_iter()
+            .flatten()
+            .filter(|ip| !ip.is_loopback())
+        {
+            assert!(now.interfaces.contains(&route));
+        }
     }
 
     #[test]

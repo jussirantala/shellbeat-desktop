@@ -9,6 +9,7 @@ use crate::download::{self, Input, Outcome};
 use crate::i18n::tr;
 use crate::index::is_in_folder;
 use crate::lyrics::{LyricsResult, find_lyrics};
+use crate::scan_local::decode_path;
 use crate::tags::file_name;
 
 /// The running download or the last one.
@@ -62,12 +63,12 @@ impl Library {
         }
         let (access, reporter) = (self.access.clone(), self.reporter.clone());
         let (from, track) = (source.to_owned(), path.to_owned());
-        let destination = folder.join(name);
+        let destination = folder.join(decode_path(name));
         let cancel = self.spawn(
             true,
             move |cancel| {
                 let input = if from.is_empty() {
-                    Input::Local(track.into())
+                    Input::Local(decode_path(&track))
                 } else {
                     Input::Remote(opener(access, &from, &track, None, cancel.clone()))
                 };

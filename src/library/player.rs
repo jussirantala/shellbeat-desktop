@@ -9,6 +9,7 @@ use crate::i18n::{tr, tr_args};
 use crate::index::is_in_folder;
 use crate::playback::{PlaybackPlan, PlayerLibrary, StreamState, TrackInfo};
 use crate::queue::QueueState;
+use crate::scan_local::decode_path;
 use crate::settings::{self, QualityMode, QueuePosition};
 use crate::stream_cache::StreamRequest;
 use crate::tags::{file_name, suffix};
@@ -149,7 +150,7 @@ impl PlayerLibrary for Library {
     fn open_original(&mut self, source: &str, path: &str) -> Option<AudioSource> {
         let track = self.view.track(source, path)?;
         if track.source_id.is_empty() {
-            return Some(AudioSource::LocalFile((&track.path).into()));
+            return Some(AudioSource::LocalFile(decode_path(&track.path)));
         }
         let bytes_per_second = if track.bitrate > 0 {
             u64::from(track.bitrate) / 8
