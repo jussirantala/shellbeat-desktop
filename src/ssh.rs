@@ -7,22 +7,37 @@ use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use pkcs8 as _;
-use russh::ChannelMsg;
-use russh::client::{self, Handle};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+use data_encoding::{BASE64, HEXUPPER_PERMISSIVE};
+use pkcs8::der::{Decode, Encode, Reader, SliceReader, asn1::OctetStringRef};
+use russh::client::{self, AuthResult, Handle};
+use russh::client::{GexParams, KeyboardInteractiveAuthResponse as Challenge};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{ChannelMsg, MethodKind, Preferred, kex, mac};
 use russh_sftp::client::{RawSftpSession, error::Error as SftpError};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
+use ssh_key as _;
 use tokio::net::TcpStream;
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
-const EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+#[derive(Clone, Copy)]
+struct Limits {
+    /// How long the server may take for one answer, or be silent while it sends a file.
+    session: Duration,
+    /// How long a command may neither read nor write.
+    exec_idle: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    session: Duration::from_secs(30),
+    exec_idle: Duration::from_secs(120),
+};
 /// Every SFTP server has to support reads of this size.
 const READ_CHUNK: usize = 32 * 1024;
 const PARALLEL_READS: usize = 64;
@@ -141,26 +156,48 @@ impl client::Handler for HostKeyCheck {
 /// One SSH session with an optional SFTP subsystem. Clones share the session, which closes with the last clone and
 /// the last open file.
 #[derive(Clone)]
-pub struct SshClient(Arc<Connection>);
+pub struct SshClient {
+    connection: Arc<Connection>,
+    stop: watch::Receiver<bool>,
+}
 
 struct Connection {
     handle: Handle<HostKeyCheck>,
     sftp: OnceCell<Arc<RawSftpSession>>,
     aborted: watch::Sender<bool>,
     fingerprint: String,
+    limits: Limits,
 }
 
 impl Connection {
-    /// Runs a future on the calling thread until it is done or the connection is aborted.
-    fn run<T>(&self, work: impl Future<Output = Result<T, SshError>>) -> Result<T, SshError> {
+    /// Runs a future on the calling thread until it is done, the connection is aborted or `stop` becomes true.
+    fn run<T>(
+        &self,
+        stop: &watch::Receiver<bool>,
+        work: impl Future<Output = Result<T, SshError>>,
+    ) -> Result<T, SshError> {
         RUNTIME.block_on(async {
-            let mut aborted = self.aborted.subscribe();
             tokio::select! {
                 biased;
-                _ = aborted.wait_for(|aborted| *aborted) => Err(SshError::cancelled()),
+                _ = wait_until_set(self.aborted.subscribe()) => Err(SshError::cancelled()),
+                _ = wait_until_set(stop.clone()) => Err(SshError::cancelled()),
                 result = work => result,
             }
         })
+    }
+
+    /// Waits for one answer. A server that does not give it in time is taken for dead, so that the calls after this
+    /// one do not wait as well.
+    async fn answer<T>(&self, what: &str, answer: impl Future<Output = T>) -> Result<T, SshError> {
+        timeout(self.limits.session, answer).await.map_err(|_| {
+            self.aborted.send_replace(true);
+            SshError::protocol(what, "timeout")
+        })
+    }
+
+    fn close_file(&self, sftp: &Arc<RawSftpSession>, handle: SftpHandle) {
+        let (sftp, limit) = (sftp.clone(), self.limits.session);
+        RUNTIME.spawn(async move { timeout(limit, sftp.close(handle)).await });
     }
 
     async fn sftp(&self) -> Result<&Arc<RawSftpSession>, SshError> {
@@ -185,15 +222,20 @@ impl Connection {
                         }
                     }
                     let sftp = RawSftpSession::new(channel.into_stream());
-                    sftp.set_timeout(SESSION_TIMEOUT.as_secs());
+                    // `answer` does it: here a request would also wait for the ones before it.
+                    sftp.set_timeout(u64::MAX);
                     sftp.init().await.map_err(|e| SshError::protocol(WHAT, e))?;
                     Ok(Arc::new(sftp))
                 };
-                timeout(SESSION_TIMEOUT, start)
-                    .await
-                    .unwrap_or_else(|_| Err(SshError::protocol(WHAT, "timeout")))
+                self.answer(WHAT, start).await?
             })
             .await
+    }
+}
+
+async fn wait_until_set(mut flag: watch::Receiver<bool>) {
+    if flag.wait_for(|set| *set).await.is_err() {
+        std::future::pending().await // nobody is left to set it
     }
 }
 
@@ -204,9 +246,13 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
 }
 
 async fn connect_socket(target: &SshTarget) -> Result<TcpStream, SshError> {
-    let addresses = tokio::net::lookup_host((target.host.as_str(), target.port))
-        .await
-        .map_err(|_| SshError::new(Status::ConnectFailed, "Cannot resolve host name"))?;
+    let lookup = tokio::net::lookup_host((target.host.as_str(), target.port));
+    let Ok(Ok(addresses)) = timeout(target.connect_timeout, lookup).await else {
+        return Err(SshError::new(
+            Status::ConnectFailed,
+            "Cannot resolve host name",
+        ));
+    };
     for address in addresses {
         if let Ok(Ok(socket)) = timeout(target.connect_timeout, TcpStream::connect(address)).await {
             // Small SFTP requests must not wait for each other.
@@ -220,7 +266,7 @@ async fn connect_socket(target: &SshTarget) -> Result<TcpStream, SshError> {
     ))
 }
 
-/// Reads an OpenSSH or PEM private key.
+/// Reads an OpenSSH, PEM or PuTTY private key.
 fn load_key(path: &Path, passphrase: &str) -> Option<PrivateKey> {
     let mut text = String::new();
     File::open(path)
@@ -228,7 +274,10 @@ fn load_key(path: &Path, passphrase: &str) -> Option<PrivateKey> {
         .take(MAX_KEY_FILE_BYTES)
         .read_to_string(&mut text)
         .ok()?;
-    let decode = |passphrase| russh::keys::decode_secret_key(&text, passphrase).ok();
+    let decode = |passphrase| {
+        let key = russh::keys::decode_secret_key(&text, passphrase).ok();
+        key.or_else(|| decode_other_pem(&text, passphrase))
+    };
     // A passphrase given for an unencrypted key is ignored.
     Some(passphrase)
         .filter(|p| !p.is_empty())
@@ -236,33 +285,186 @@ fn load_key(path: &Path, passphrase: &str) -> Option<PrivateKey> {
         .or_else(|| decode(None))
 }
 
-async fn authenticate(handle: &mut Handle<HostKeyCheck>, target: &SshTarget) -> bool {
-    let result = match &target.auth {
+/// The PEM keys that russh does not read: encrypted traditional ones, and PKCS#8 with the curve written out.
+fn decode_other_pem(text: &str, passphrase: Option<&str>) -> Option<PrivateKey> {
+    let mut lines = text.lines().map(str::trim);
+    let begin = lines.find(|line| line.starts_with("-----BEGIN "))?;
+    let label = begin.strip_prefix("-----BEGIN ")?.strip_suffix("-----")?;
+    let mut encryption = None;
+    let mut body = String::new();
+    for line in lines.take_while(|line| !line.starts_with("-----END ")) {
+        match line.split_once(':') {
+            Some(("DEK-Info", value)) => encryption = value.trim().split_once(','),
+            Some(_) => {}
+            None => body.push_str(line),
+        }
+    }
+    let data = BASE64.decode(body.as_bytes()).ok()?;
+    let plain = |label, data: &[u8]| {
+        let body = BASE64.encode(data);
+        let text = format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n");
+        russh::keys::decode_secret_key(&text, None).ok()
+    };
+    if let Some((cipher, iv)) = encryption {
+        let iv = HEXUPPER_PERMISSIVE.decode(iv.as_bytes()).ok()?;
+        return plain(label, &decrypt_pem(cipher, &iv, passphrase?, data)?);
+    }
+    let decrypted;
+    let document = match passphrase {
+        Some(passphrase) => {
+            let encrypted = pkcs8::EncryptedPrivateKeyInfoRef::from_der(&data).ok()?;
+            decrypted = encrypted.decrypt(passphrase).ok()?;
+            decrypted.as_bytes()
+        }
+        None => &data,
+    };
+    plain("EC PRIVATE KEY", &sec1_with_curve(document)?) // check:allow-secret
+}
+
+/// OpenSSL's traditional PEM encryption.
+fn decrypt_pem(cipher: &str, iv: &[u8], passphrase: &str, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    fn decrypt<C: BlockModeDecrypt + KeyIvInit>(
+        iv: &[u8],
+        passphrase: &str,
+        data: &mut [u8],
+    ) -> Option<usize> {
+        let mut key: Vec<u8> = Vec::new();
+        while key.len() < C::key_size() {
+            let last = key.len().saturating_sub(16);
+            let salted = [&key[last..], passphrase.as_bytes(), iv.get(..8)?].concat();
+            key.extend(md5::compute(salted).0);
+        }
+        let cipher = C::new_from_slices(&key[..C::key_size()], iv).ok()?;
+        Some(cipher.decrypt_padded::<Pkcs7>(data).ok()?.len())
+    }
+    let decrypt = match cipher {
+        "AES-128-CBC" => decrypt::<cbc::Decryptor<aes::Aes128>>,
+        "AES-192-CBC" => decrypt::<cbc::Decryptor<aes::Aes192>>,
+        "AES-256-CBC" => decrypt::<cbc::Decryptor<aes::Aes256>>,
+        "DES-EDE3-CBC" => decrypt::<cbc::Decryptor<des::TdesEde3>>,
+        _ => return None,
+    };
+    let length = decrypt(iv, passphrase, &mut data)?;
+    data.truncate(length);
+    Some(data)
+}
+
+/// Moves the curve of a PKCS#8 EC key into the key itself: russh knows written out curves only there.
+fn sec1_with_curve(pkcs8: &[u8]) -> Option<Vec<u8>> {
+    fn element(tag: u8, content: &[u8]) -> Vec<u8> {
+        let length = content.len();
+        let header = match length {
+            0..=0x7f => vec![tag, length as u8],
+            0x80..=0xff => vec![tag, 0x81, length as u8],
+            _ => vec![tag, 0x82, (length >> 8) as u8, length as u8],
+        };
+        [header, content.to_vec()].concat()
+    }
+    let info = pkcs8::PrivateKeyInfoRef::from_der(pkcs8).ok()?;
+    let curve = info.algorithm.parameters?.to_der().ok()?;
+    let key = SliceReader::new(info.private_key.as_bytes())
+        .ok()?
+        .sequence(|key| {
+            key.decode::<u8>()?;
+            let number = <&OctetStringRef>::decode(key)?.as_bytes().to_vec();
+            key.drain(key.remaining_len())?;
+            pkcs8::der::Result::Ok(number)
+        })
+        .ok()?;
+    let parts = [element(2, &[1]), element(4, &key), element(0xa0, &curve)];
+    Some(element(0x30, &parts.concat()))
+}
+
+/// russh's own choice, then what only old servers need. The order decides: SHA-1 is used when nothing else is common.
+fn algorithms() -> Preferred {
+    let mut preferred = Preferred::DEFAULT;
+    preferred.kex.to_mut().extend([
+        kex::ECDH_SHA2_NISTP256,
+        kex::ECDH_SHA2_NISTP384,
+        kex::ECDH_SHA2_NISTP521,
+        kex::DH_G16_SHA512,
+        kex::DH_G18_SHA512,
+        kex::DH_GEX_SHA1,
+        kex::DH_G14_SHA1,
+        kex::DH_G1_SHA1,
+    ]);
+    let macs = [mac::HMAC_SHA1_ETM, mac::HMAC_SHA1];
+    preferred.mac.to_mut().extend(macs);
+    preferred
+}
+
+async fn authenticate(
+    handle: &mut Handle<HostKeyCheck>,
+    target: &SshTarget,
+) -> Result<bool, russh::Error> {
+    let user = &target.user;
+    match &target.auth {
         Auth::Password(password) => {
-            handle
-                .authenticate_password(&target.user, password.as_str())
-                .await
+            // Asked first, because a password sent to a server that does not take it counts as a failed login there.
+            let offered = match handle.authenticate_none(user).await? {
+                AuthResult::Success => return Ok(true),
+                AuthResult::Failure {
+                    remaining_methods, ..
+                } => remaining_methods,
+            };
+            if offered.contains(&MethodKind::KeyboardInteractive)
+                && !offered.contains(&MethodKind::Password)
+            {
+                return answer_prompt(handle, user, password).await;
+            }
+            let result = handle.authenticate_password(user, password).await?;
+            Ok(result.success())
         }
         Auth::Key { path, passphrase } => {
-            let Some(key) = load_key(path, passphrase) else {
-                return false;
+            let Some(key) = load_key(path, passphrase).map(Arc::new) else {
+                return Ok(false);
             };
-            let hash = if key.algorithm().is_rsa() {
-                // Never SHA-1, whatever the server says.
-                let best = handle.best_supported_rsa_hash().await.ok().flatten();
-                Some(best.flatten().unwrap_or(HashAlg::Sha512))
+            // SHA-1 only when the server names nothing better, or takes nothing better.
+            let (sha512, sha256) = (Some(HashAlg::Sha512), Some(HashAlg::Sha256));
+            let hashes = if key.algorithm().is_rsa() {
+                match handle.best_supported_rsa_hash().await? {
+                    Some(best) => vec![best],
+                    None => vec![sha512, sha256, None],
+                }
             } else {
-                None
+                vec![None]
             };
-            handle
-                .authenticate_publickey(
-                    &target.user,
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                )
-                .await
+            for hash in hashes {
+                let key = PrivateKeyWithHashAlg::new(key.clone(), hash);
+                if handle.authenticate_publickey(user, key).await?.success() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
-    };
-    result.is_ok_and(|r| r.success())
+    }
+}
+
+/// Keyboard-interactive login. The password answers one hidden prompt; any other question ends the login.
+async fn answer_prompt(
+    handle: &mut Handle<HostKeyCheck>,
+    user: &str,
+    password: &str,
+) -> Result<bool, russh::Error> {
+    let mut password = Some(password.to_owned());
+    let mut reply = handle
+        .authenticate_keyboard_interactive_start(user, None)
+        .await?;
+    loop {
+        let prompts = match reply {
+            Challenge::Success => return Ok(true),
+            Challenge::Failure { .. } => return Ok(false),
+            Challenge::InfoRequest { prompts, .. } => prompts,
+        };
+        let answers = match &prompts[..] {
+            [] => Vec::new(),
+            [prompt] if !prompt.echo && password.is_some() => password.take().into_iter().collect(),
+            _ => return Ok(false),
+        };
+        reply = handle
+            .authenticate_keyboard_interactive_respond(answers)
+            .await?;
+    }
 }
 
 impl SshClient {
@@ -273,6 +475,15 @@ impl SshClient {
         pinned: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<Self, SshError> {
+        Self::open_with(target, pinned, cancel, LIMITS)
+    }
+
+    fn open_with(
+        target: &SshTarget,
+        pinned: Option<&str>,
+        cancel: &AtomicBool,
+        limits: Limits,
+    ) -> Result<Self, SshError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(SshError::cancelled());
         }
@@ -280,12 +491,16 @@ impl SshClient {
             tokio::select! {
                 biased;
                 _ = wait_for_cancel(cancel) => Err(SshError::cancelled()),
-                result = Self::open_async(target, pinned) => result,
+                result = Self::open_async(target, pinned, limits) => result,
             }
         })
     }
 
-    async fn open_async(target: &SshTarget, pinned: Option<&str>) -> Result<Self, SshError> {
+    async fn open_async(
+        target: &SshTarget,
+        pinned: Option<&str>,
+        limits: Limits,
+    ) -> Result<Self, SshError> {
         let socket = connect_socket(target).await?;
         let pinned = pinned.filter(|p| !p.is_empty()).map(str::to_owned);
         let presented = Arc::new(Mutex::new(None));
@@ -295,8 +510,12 @@ impl SshClient {
         };
         let mut config = client::Config::default();
         config.window_size = 2 * READ_WINDOW as u32;
+        config.preferred = algorithms();
+        if let Ok(groups) = GexParams::new(2048, 8192, 8192) {
+            config.gex = groups;
+        }
         let handshake = timeout(
-            SESSION_TIMEOUT,
+            limits.session,
             client::connect_stream(Arc::new(config), socket, check),
         )
         .await;
@@ -324,49 +543,94 @@ impl SshClient {
             Ok(Err(error)) => return Err(handshake_failed(error.to_string())),
             Err(_) => return Err(handshake_failed("timeout".into())),
         };
-        let accepted = timeout(SESSION_TIMEOUT, authenticate(&mut handle, target)).await;
-        if accepted != Ok(true) {
-            let message = match target.auth {
-                Auth::Password(_) => "Password authentication failed",
-                Auth::Key { .. } => "Key authentication failed (wrong key, passphrase or user)",
-            };
-            return Err(fail(Status::AuthFailed, message.into()));
+        match timeout(limits.session, authenticate(&mut handle, target)).await {
+            Ok(Ok(true)) => {}
+            Ok(_) => {
+                let message = match target.auth {
+                    Auth::Password(_) => "Password authentication failed",
+                    Auth::Key { .. } => "Key authentication failed (wrong key, passphrase or user)",
+                };
+                return Err(fail(Status::AuthFailed, message.into()));
+            }
+            Err(_) => {
+                return Err(fail(
+                    Status::ConnectFailed,
+                    "The server stopped answering".into(),
+                ));
+            }
         }
-        Ok(Self(Arc::new(Connection {
-            handle,
-            sftp: OnceCell::new(),
-            aborted: watch::Sender::new(false),
-            fingerprint: fingerprint.unwrap_or_default(),
-        })))
+        let aborted = watch::Sender::new(false);
+        Ok(Self {
+            stop: aborted.subscribe(),
+            connection: Arc::new(Connection {
+                handle,
+                sftp: OnceCell::new(),
+                aborted,
+                fingerprint: fingerprint.unwrap_or_default(),
+                limits,
+            }),
+        })
+    }
+
+    /// Runs `work` with a client for the same session whose calls, also those of its files, fail at once when
+    /// `cancel` becomes true. The session itself stays usable.
+    pub fn with_cancel<T>(&self, cancel: &AtomicBool, work: impl FnOnce(&Self) -> T) -> T {
+        let stop = watch::Sender::new(false);
+        let client = Self {
+            connection: self.connection.clone(),
+            stop: stop.subscribe(),
+        };
+        let (running, finished) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let tick = Duration::from_millis(50);
+                while finished.recv_timeout(tick) == Err(RecvTimeoutError::Timeout) {
+                    if cancel.load(Ordering::Relaxed) {
+                        stop.send_replace(true);
+                        break;
+                    }
+                }
+            });
+            let running = running; // dropped at the end, also when `work` panics
+            let result = work(&client);
+            drop(running);
+            result
+        })
+    }
+
+    fn run<T>(&self, work: impl Future<Output = Result<T, SshError>>) -> Result<T, SshError> {
+        self.connection.run(&self.stop, work)
     }
 
     /// The host key the server presented.
     pub fn fingerprint(&self) -> &str {
-        &self.0.fingerprint
+        &self.connection.fingerprint
     }
 
     /// Makes every running and later call on this session, its clones and its files fail at once.
     pub fn abort(&self) {
-        self.0.aborted.send_replace(true);
+        self.connection.aborted.send_replace(true);
     }
 
     /// Starts the SFTP subsystem. The other SFTP calls do this when needed.
     pub fn open_sftp(&self) -> Result<(), SshError> {
-        self.0.run(async { self.0.sftp().await.map(|_| ()) })
+        self.run(async { self.connection.sftp().await.map(|_| ()) })
     }
 
     /// The folders and regular files of a folder; symlinks and specials are not followed.
     pub fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, SshError> {
-        self.0.run(async {
-            let sftp = self.0.sftp().await?;
-            let handle = sftp
-                .opendir(sftp_path(path))
-                .await
+        self.run(async {
+            let connection = &self.connection;
+            let sftp = connection.sftp().await?;
+            let handle = connection
+                .answer("Cannot open folder", sftp.opendir(sftp_path(path)))
+                .await?
                 .map_err(|e| SshError::protocol("Cannot open folder", e))?
                 .handle;
             let mut entries = Vec::new();
             let result = loop {
-                let names = match sftp.readdir(handle.clone()).await {
+                let answer = sftp.readdir(handle.clone());
+                let names = match connection.answer("Cannot read folder", answer).await? {
                     Ok(names) if !names.files.is_empty() => names.files,
                     Ok(_) => break Ok(entries),
                     Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
@@ -383,18 +647,19 @@ impl SshClient {
                     break Err(SshError::protocol("Cannot read folder", "too many entries"));
                 }
             };
-            let _ = sftp.close(handle).await;
+            connection.close_file(sftp, handle);
             result
         })
     }
 
     /// Follows symlinks. `name` is the given path.
     pub fn stat(&self, path: &str) -> Result<SftpEntry, SshError> {
-        self.0.run(async {
-            let sftp = self.0.sftp().await?;
-            let attrs = sftp
-                .stat(sftp_path(path))
-                .await
+        self.run(async {
+            let sftp = self.connection.sftp().await?;
+            let attrs = self
+                .connection
+                .answer("Cannot stat", sftp.stat(sftp_path(path)))
+                .await?
                 .map_err(|e| SshError::protocol("Cannot stat", e))?
                 .attrs;
             Ok(entry(path.to_owned(), &attrs))
@@ -402,23 +667,26 @@ impl SshClient {
     }
 
     pub fn open_file(&self, path: &str) -> Result<RemoteFile, SshError> {
-        self.0.run(async {
-            let sftp = self.0.sftp().await?;
-            let size = sftp
-                .stat(path)
-                .await
+        self.run(async {
+            let connection = &self.connection;
+            let sftp = connection.sftp().await?;
+            let size = connection
+                .answer("Cannot stat file", sftp.stat(path))
+                .await?
                 .map_err(|e| SshError::protocol("Cannot stat file", e))?
                 .attrs
                 .size
                 .ok_or_else(|| SshError::protocol("Cannot stat file", "no size"))?;
-            let handle = sftp
-                .open(path, OpenFlags::READ, FileAttributes::default())
-                .await
+            let open = sftp.open(path, OpenFlags::READ, FileAttributes::default());
+            let handle = connection
+                .answer("Cannot open file", open)
+                .await?
                 .map_err(|e| SshError::protocol("Cannot open file", e))?
                 .handle;
             Ok(RemoteFile {
                 size,
-                connection: self.0.clone(),
+                connection: connection.clone(),
+                stop: self.stop.clone(),
                 sftp: sftp.clone(),
                 handle,
             })
@@ -434,20 +702,19 @@ impl SshClient {
         on_output: &mut dyn FnMut(&[u8]),
         cancel: &AtomicBool,
     ) -> Result<i32, SshError> {
-        self.0.run(async {
+        self.run(async {
+            let connection = &self.connection;
             let start = async {
-                let channel = self.0.handle.channel_open_session().await?;
+                let channel = connection.handle.channel_open_session().await?;
                 channel.exec(true, command).await?;
                 Ok::<_, russh::Error>(channel)
             };
             let channel = tokio::select! {
                 biased;
                 _ = wait_for_cancel(cancel) => return Err(SshError::cancelled()),
-                started = timeout(SESSION_TIMEOUT, start) => match started {
-                    Ok(Ok(channel)) => channel,
-                    Ok(Err(e)) => return Err(SshError::protocol("Cannot open channel", e)),
-                    Err(_) => return Err(SshError::protocol("Cannot open channel", "timeout")),
-                },
+                started = connection.answer("Cannot open channel", start) => {
+                    started?.map_err(|e| SshError::protocol("Cannot open channel", e))?
+                }
             };
             let (mut output, input) = channel.split();
             let last_progress = Cell::new(Instant::now());
@@ -472,7 +739,7 @@ impl SshClient {
                         }
                         message = output.wait() => message,
                         _ = sleep(Duration::from_millis(500)) => {
-                            if last_progress.get().elapsed() >= EXEC_IDLE_TIMEOUT {
+                            if last_progress.get().elapsed() >= connection.limits.exec_idle {
                                 return Err(SshError::new(Status::ProtocolError, "Command timed out"));
                             }
                             continue;
@@ -507,7 +774,8 @@ impl SshClient {
             };
             if result.is_err() {
                 // Closing the channel ends the remote command.
-                let _ = timeout(Duration::from_secs(1), input.close()).await;
+                let limit = connection.limits.session;
+                RUNTIME.spawn(async move { timeout(limit, input.close()).await });
             }
             result
         })
@@ -531,6 +799,7 @@ fn entry(name: String, attrs: &FileAttributes) -> SftpEntry {
 pub struct RemoteFile {
     pub size: u64,
     connection: Arc<Connection>,
+    stop: watch::Receiver<bool>,
     sftp: Arc<RawSftpSession>,
     handle: SftpHandle,
 }
@@ -557,7 +826,10 @@ impl RemoteFile {
                     });
                     next += length;
                 }
-                let Some(read) = reads.join_next().await else {
+                let read = self
+                    .connection
+                    .answer("Cannot read file", reads.join_next());
+                let Some(read) = read.await? else {
                     break;
                 };
                 let (start, length, data, error) =
@@ -573,7 +845,9 @@ impl RemoteFile {
                 _ => Ok(end),
             }
         };
-        self.connection.run(work).map_err(io::Error::other)
+        self.connection
+            .run(&self.stop, work)
+            .map_err(io::Error::other)
     }
 }
 
@@ -602,8 +876,8 @@ async fn read_chunk(
 
 impl Drop for RemoteFile {
     fn drop(&mut self) {
-        let (sftp, handle) = (self.sftp.clone(), std::mem::take(&mut self.handle));
-        RUNTIME.spawn(async move { sftp.close(handle).await });
+        let handle = std::mem::take(&mut self.handle);
+        self.connection.close_file(&self.sftp, handle);
     }
 }
 
@@ -615,6 +889,7 @@ pub struct RemoteReader {
     block_start: u64,
     block: Vec<u8>,
     transferred: u64,
+    failed: bool,
 }
 
 impl RemoteReader {
@@ -625,6 +900,7 @@ impl RemoteReader {
             block_start: 0,
             block: Vec::new(),
             transferred: 0,
+            failed: false,
         }
     }
 
@@ -632,13 +908,19 @@ impl RemoteReader {
         self.transferred
     }
 
+    /// A read failed, so what a tag parser made of the file is not the truth about it.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn fetch(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let got = self.file.read_at(self.position, buffer)?;
-        self.transferred += got as u64;
-        if got == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into()); // the file shrank
-        }
-        Ok(got)
+        let got = match self.file.read_at(self.position, buffer) {
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()), // the file shrank
+            result => result,
+        };
+        self.failed |= got.is_err();
+        self.transferred += *got.as_ref().unwrap_or(&0) as u64;
+        got
     }
 }
 
@@ -700,15 +982,26 @@ pub(crate) mod test_server {
     /// Output and exit status of a command, or `None` to drop the connection.
     pub type Exec = dyn Fn(&str, &[u8]) -> Option<(Vec<u8>, u32)> + Send + Sync;
 
+    /// The text and whether the answer is shown.
+    pub type Prompt = (std::borrow::Cow<'static, str>, bool);
+
     pub struct Shared {
         /// Path to mode and content. The folder "/locked" cannot be listed.
         pub files: Mutex<BTreeMap<String, (u32, Vec<u8>)>>,
         pub client_key: Mutex<Option<PublicKey>>,
         /// Every credential that arrived.
         pub logins: Mutex<Vec<String>>,
+        /// The prompts of each keyboard-interactive round.
+        pub questions: Mutex<Vec<Vec<Prompt>>>,
         pub sessions: AtomicUsize,
         /// Longest answer to a read request.
         pub max_read: AtomicUsize,
+        /// Every read fails.
+        pub unreadable: AtomicBool,
+        /// SFTP requests and logins get no answer; the connection stays open.
+        pub stalled: AtomicBool,
+        /// Requests that wait because of `stalled`.
+        pub waiting: AtomicUsize,
         exec: Box<Exec>,
     }
 
@@ -718,8 +1011,26 @@ pub(crate) mod test_server {
         pub shared: Arc<Shared>,
     }
 
+    impl Shared {
+        async fn answer(&self) {
+            if self.stalled.load(Ordering::SeqCst) {
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                while self.stalled.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    }
+
     impl TestServer {
         pub fn start(
+            exec: impl Fn(&str, &[u8]) -> Option<(Vec<u8>, u32)> + Send + Sync + 'static,
+        ) -> Self {
+            Self::with_config(|_| {}, exec)
+        }
+
+        pub fn with_config(
+            configure: impl FnOnce(&mut server::Config),
             exec: impl Fn(&str, &[u8]) -> Option<(Vec<u8>, u32)> + Send + Sync + 'static,
         ) -> Self {
             let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
@@ -727,13 +1038,18 @@ pub(crate) mod test_server {
             let mut config = server::Config::default();
             config.keys = vec![key];
             config.auth_rejection_time = Duration::ZERO;
+            configure(&mut config);
             let config = Arc::new(config);
             let shared = Arc::new(Shared {
                 files: Mutex::default(),
                 client_key: Mutex::default(),
                 logins: Mutex::default(),
+                questions: Mutex::default(),
                 sessions: AtomicUsize::new(0),
                 max_read: AtomicUsize::new(usize::MAX),
+                unreadable: AtomicBool::new(false),
+                stalled: AtomicBool::new(false),
+                waiting: AtomicUsize::new(0),
                 exec: Box::new(exec),
             });
             let listener = RUNTIME
@@ -748,6 +1064,7 @@ pub(crate) mod test_server {
                         state.sessions.fetch_add(1, Ordering::SeqCst);
                         let connection = Connection {
                             shared: state.clone(),
+                            round: 0,
                             channels: HashMap::new(),
                         };
                         if let Ok(session) = server::run_stream(config, socket, connection).await {
@@ -795,6 +1112,7 @@ pub(crate) mod test_server {
 
     struct Connection {
         shared: Arc<Shared>,
+        round: usize,
         channels: HashMap<ChannelId, Channel<Msg>>,
     }
 
@@ -809,10 +1127,38 @@ pub(crate) mod test_server {
 
         async fn auth_password(&mut self, user: &str, pass: &str) -> Result<Reply, Self::Error> {
             self.log(format!("password {user}"));
+            self.shared.answer().await;
             Ok(if user == USER && pass == PASS {
                 Reply::Accept
             } else {
                 Reply::reject()
+            })
+        }
+
+        /// Asks what `questions` holds: the prompt and whether the answer is shown, one round for each.
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            user: &str,
+            _: &str,
+            response: Option<server::Response<'a>>,
+        ) -> Result<Reply, Self::Error> {
+            let questions = self.shared.questions.lock().unwrap().clone();
+            if let Some(answers) = response {
+                let answers: Vec<_> = answers.map(|a| a.to_vec()).collect();
+                let asked = questions.get(self.round).cloned().unwrap_or_default();
+                self.round += 1;
+                self.log(format!("{} answers {user}", answers.len()));
+                if answers.len() != asked.len() || answers.iter().any(|a| a != PASS.as_bytes()) {
+                    return Ok(Reply::reject());
+                }
+            }
+            Ok(match questions.get(self.round) {
+                Some(prompts) => Reply::Partial {
+                    name: "".into(),
+                    instructions: "".into(),
+                    prompts: prompts.clone().into(),
+                },
+                None => Reply::Accept,
             })
         }
 
@@ -938,6 +1284,7 @@ pub(crate) mod test_server {
         }
 
         async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            self.shared.answer().await;
             let attrs = self.attributes(&path)?;
             Ok(Attrs { id, attrs })
         }
@@ -961,6 +1308,10 @@ pub(crate) mod test_server {
             offset: u64,
             len: u32,
         ) -> Result<Data, StatusCode> {
+            self.shared.answer().await;
+            if self.shared.unreadable.load(Ordering::SeqCst) {
+                return Err(StatusCode::Failure);
+            }
             let files = self.shared.files.lock().unwrap();
             let path = String::from_utf8_lossy(handle.as_bytes());
             let (_, content) = files.get(&*path).ok_or(StatusCode::NoSuchFile)?;
@@ -977,6 +1328,7 @@ pub(crate) mod test_server {
         }
 
         async fn opendir(&mut self, id: u32, path: String) -> Result<SftpReply, StatusCode> {
+            self.shared.answer().await;
             if path == "/locked" {
                 return Err(StatusCode::PermissionDenied);
             }
@@ -1023,6 +1375,7 @@ pub(crate) mod test_server {
 mod tests {
     use super::test_server::*;
     use super::*;
+    use russh::keys::PublicKey;
 
     static GO: AtomicBool = AtomicBool::new(false);
 
@@ -1087,53 +1440,426 @@ mod tests {
         assert_eq!(error.message, "Cannot connect to server");
     }
 
+    const PHRASE: &str = "open sesame";
+
+    /// The key logs in with its passphrase and not with another one.
+    fn check_key(server: &TestServer, path: &Path, public: PublicKey, phrase: &str) {
+        *server.shared.client_key.lock().unwrap() = Some(public);
+        let open = |phrase: &str| {
+            let target = server.target(Auth::Key {
+                path: path.to_owned(),
+                passphrase: phrase.into(),
+            });
+            SshClient::open(&target, Some(&server.fingerprint), &GO).map(|_| ())
+        };
+        assert_eq!(open(phrase), Ok(()), "{path:?}");
+        if phrase.is_empty() {
+            assert_eq!(open("needless"), Ok(()), "{path:?}");
+        } else {
+            for wrong in ["", "wrong"] {
+                let error = open(wrong).unwrap_err();
+                assert_eq!(error.status, Status::AuthFailed, "{path:?}");
+            }
+        }
+    }
+
+    /// `None` when this ssh-keygen cannot write such a key.
+    fn try_key(path: &Path, phrase: &str, arguments: &[&str]) -> Option<PublicKey> {
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-N", phrase, "-f"])
+            .arg(path)
+            .args(arguments)
+            .output()
+            .expect("ssh-keygen is installed");
+        let public = || russh::keys::load_public_key(path.with_extension("pub")).unwrap();
+        made.status.success().then(public)
+    }
+
+    fn make_key(path: &Path, phrase: &str, arguments: &[&str]) -> PublicKey {
+        try_key(path, phrase, arguments).unwrap_or_else(|| panic!("{arguments:?}"))
+    }
+
+    const KEY_TYPES: [(&str, &[&str]); 5] = [
+        ("ed25519", &["-t", "ed25519"]),
+        ("ecdsa256", &["-t", "ecdsa", "-b", "256"]),
+        ("ecdsa384", &["-t", "ecdsa", "-b", "384"]),
+        ("ecdsa521", &["-t", "ecdsa", "-b", "521"]),
+        ("rsa", &["-t", "rsa", "-b", "2048"]),
+    ];
+
     #[test]
     fn keys_of_every_format() {
         let folder = tempfile::tempdir().unwrap();
         let server = quiet_server();
-        let formats: [(&str, &[&str]); 6] = [
-            ("ed25519", &["-t", "ed25519"]),
-            ("ecdsa", &["-t", "ecdsa"]),
-            ("ecdsa-pem", &["-t", "ecdsa", "-m", "PEM"]),
-            ("rsa", &["-t", "rsa", "-b", "2048"]),
-            ("rsa-pem", &["-t", "rsa", "-b", "2048", "-m", "PEM"]),
-            ("rsa-pkcs8", &["-t", "rsa", "-b", "2048", "-m", "PKCS8"]),
-        ];
-        for (name, arguments) in formats {
-            for phrase in ["", "open sesame"] {
-                if name == "ecdsa-pem" && !phrase.is_empty() {
-                    continue; // russh cannot decrypt the traditional EC format
-                }
-                let path = folder.path().join(format!("{name}{}", phrase.len()));
-                let made = std::process::Command::new("ssh-keygen")
-                    .args(["-q", "-N", phrase, "-f"])
-                    .arg(&path)
-                    .args(arguments)
-                    .status()
-                    .expect("ssh-keygen is installed");
-                assert!(made.success());
-                let public = russh::keys::load_public_key(path.with_extension("pub")).unwrap();
-                *server.shared.client_key.lock().unwrap() = Some(public);
-                let key = |phrase: &str| Auth::Key {
-                    path: path.clone(),
-                    passphrase: phrase.into(),
-                };
-                let open = |auth| {
-                    let target = server.target(auth);
-                    SshClient::open(&target, Some(&server.fingerprint), &GO).map(|_| ())
-                };
-                assert_eq!(open(key(phrase)), Ok(()), "{name} {phrase:?}");
-                if phrase.is_empty() {
-                    assert_eq!(open(key("needless")), Ok(()), "{name}");
-                } else {
-                    let error = open(key("wrong")).unwrap_err();
-                    assert_eq!(error.status, Status::AuthFailed, "{name}");
+        for (name, kind) in KEY_TYPES {
+            for format in ["RFC4716", "PEM", "PKCS8"] {
+                for phrase in ["", PHRASE] {
+                    let path = folder
+                        .path()
+                        .join(format!("{name}{format}{}", phrase.len()));
+                    let arguments = [kind, &["-m", format]].concat();
+                    let Some(public) = try_key(&path, phrase, &arguments) else {
+                        // Apple's writes Ed25519 only in the OpenSSH format.
+                        assert!(name == "ed25519" && format != "RFC4716", "{arguments:?}");
+                        continue;
+                    };
+                    check_key(&server, &path, public, phrase);
                 }
             }
         }
         let logins = server.logins();
         assert!(logins.iter().any(|l| l.starts_with("rsa-sha2-512 ")));
         assert!(!logins.iter().any(|l| l.starts_with("ssh-rsa ")));
+    }
+
+    #[test]
+    fn keys_with_every_cipher() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = quiet_server();
+        for cipher in [
+            "3des-cbc",
+            "aes128-cbc",
+            "aes192-cbc",
+            "aes256-cbc",
+            "aes128-ctr",
+            "aes192-ctr",
+            "aes256-ctr",
+            "aes128-gcm@openssh.com",
+            "aes256-gcm@openssh.com",
+            "chacha20-poly1305@openssh.com",
+        ] {
+            let path = folder.path().join(cipher.split('@').next().unwrap());
+            let public = make_key(&path, PHRASE, &["-t", "ed25519", "-Z", cipher]);
+            check_key(&server, &path, public, PHRASE);
+        }
+    }
+
+    /// The traditional PEM ciphers that only OpenSSL writes; skipped when it is missing.
+    #[test]
+    fn openssl_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = quiet_server();
+        for (name, kind) in [("rsa", KEY_TYPES[4].1), ("ec", KEY_TYPES[2].1)] {
+            let plain = folder.path().join(name);
+            let public = make_key(&plain, "", &[kind, &["-m", "PEM"]].concat());
+            for (option, cipher) in [
+                ("-aes128", "AES-128-CBC"),
+                ("-aes192", "AES-192-CBC"),
+                ("-aes256", "AES-256-CBC"),
+                ("-des3", "DES-EDE3-CBC"),
+            ] {
+                let path = folder.path().join(format!("{name}{option}"));
+                // OpenSSL 3 needs "-traditional" for RSA, others do not know it.
+                let encrypted = [&["-traditional"][..], &[]].iter().any(|extra| {
+                    std::process::Command::new("openssl")
+                        .args([name, option])
+                        .args(*extra)
+                        .args(["-passout", &format!("pass:{PHRASE}"), "-in"])
+                        .arg(&plain)
+                        .arg("-out")
+                        .arg(&path)
+                        .output()
+                        .is_ok_and(|run| run.status.success())
+                });
+                if !encrypted {
+                    eprintln!("skipped: openssl cannot write {name} {cipher}");
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(text.contains(cipher), "{name} {cipher}");
+                check_key(&server, &path, public.clone(), PHRASE);
+            }
+        }
+    }
+
+    /// Writes a key the way PuTTYgen does.
+    fn putty_key(key: &PrivateKey, version: u8, phrase: &str) -> String {
+        use cbc::cipher::{BlockModeEncrypt, block_padding::NoPadding};
+        use hmac::{Hmac, KeyInit, Mac};
+        use russh::keys::ssh_key::private::{EcdsaKeypair, KeypairData};
+        use sha1::{Digest, Sha1};
+
+        let string = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes(), bytes].concat();
+        let number = |bytes: &[u8]| {
+            let start = bytes.iter().take_while(|&&b| b == 0).count();
+            let sign = if bytes[start] & 0x80 != 0 {
+                &[0][..]
+            } else {
+                &[]
+            };
+            string(&[sign, &bytes[start..]].concat())
+        };
+        let mut private = match key.key_data() {
+            KeypairData::Ed25519(pair) => string(&pair.private.to_bytes()),
+            KeypairData::Ecdsa(EcdsaKeypair::NistP256 { private, .. }) => {
+                number(private.as_slice())
+            }
+            KeypairData::Rsa(pair) => {
+                let private = pair.private();
+                let parts = [private.d(), private.p(), private.q(), private.iqmp()];
+                parts.map(|part| number(part.as_bytes())).concat()
+            }
+            _ => unreachable!(),
+        };
+        let public = key.public_key().to_bytes().unwrap();
+        let algorithm = key.algorithm().to_string();
+        let encryption = if phrase.is_empty() {
+            "none"
+        } else {
+            "aes256-cbc"
+        };
+        let phrase = phrase.as_bytes();
+        let sha1 = |parts: &[&[u8]]| Sha1::digest(parts.concat()).to_vec();
+        let mut derivation = String::new();
+        let mut secrets = vec![0; 80]; // cipher key, IV and MAC key
+        if version == 2 {
+            let cipher_key = [sha1(&[&[0; 4], phrase]), sha1(&[&[0, 0, 0, 1], phrase])].concat();
+            secrets[..32].copy_from_slice(&cipher_key[..32]);
+            secrets.truncate(48);
+            secrets.extend(sha1(&[b"putty-private-key-file-mac-key", phrase]));
+        } else if phrase.is_empty() {
+            secrets.truncate(48);
+        } else {
+            let salt = [7; 16];
+            let cost = argon2::Params::new(64, 2, 1, None).unwrap();
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, cost)
+                .hash_password_into(phrase, &salt, &mut secrets)
+                .unwrap();
+            derivation = format!(
+                "Key-Derivation: Argon2id\nArgon2-Memory: 64\nArgon2-Passes: 2\n\
+                 Argon2-Parallelism: 1\nArgon2-Salt: {}\n",
+                data_encoding::HEXLOWER.encode(&salt)
+            );
+        }
+        if !phrase.is_empty() {
+            let padding = sha1(&[&private]);
+            let missing = private.len().next_multiple_of(16) - private.len();
+            private.extend_from_slice(&padding[..missing]);
+        }
+        let signed = [
+            algorithm.as_bytes(),
+            encryption.as_bytes(),
+            b"a comment",
+            &public,
+            &private,
+        ];
+        let signed = signed.map(string).concat();
+        let mac = if version == 2 {
+            let mac = Hmac::<Sha1>::new_from_slice(&secrets[48..]).unwrap();
+            mac.chain_update(&signed).finalize().into_bytes().to_vec()
+        } else {
+            let mac = Hmac::<sha2::Sha256>::new_from_slice(&secrets[48..]).unwrap();
+            mac.chain_update(&signed).finalize().into_bytes().to_vec()
+        };
+        if !phrase.is_empty() {
+            let length = private.len();
+            cbc::Encryptor::<aes::Aes256>::new_from_slices(&secrets[..32], &secrets[32..48])
+                .unwrap()
+                .encrypt_padded::<NoPadding>(&mut private, length)
+                .unwrap();
+        }
+        let lines = |data: &[u8]| {
+            let text = BASE64.encode(data);
+            let lines: Vec<_> = text
+                .as_bytes()
+                .chunks(64)
+                .map(String::from_utf8_lossy)
+                .collect();
+            format!("{}\n{}", lines.len(), lines.join("\n"))
+        };
+        format!(
+            "PuTTY-User-Key-File-{version}: {algorithm}\nEncryption: {encryption}\n\
+             Comment: a comment\nPublic-Lines: {}\n{derivation}Private-Lines: {}\nPrivate-MAC: {}\n",
+            lines(&public),
+            lines(&private),
+            data_encoding::HEXLOWER.encode(&mac)
+        )
+    }
+
+    #[test]
+    fn putty_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = quiet_server();
+        for (name, kind) in [KEY_TYPES[0], KEY_TYPES[1], KEY_TYPES[4]] {
+            let source = folder.path().join(name);
+            let public = make_key(&source, "", kind);
+            let key = load_key(&source, "").unwrap();
+            for version in [2, 3] {
+                for phrase in ["", PHRASE] {
+                    let path = folder
+                        .path()
+                        .join(format!("{name}{version}{}.ppk", phrase.len()));
+                    // PuTTY writes the line ends of Windows there.
+                    let text = putty_key(&key, version, phrase).replace('\n', "\r\n");
+                    std::fs::write(&path, text).unwrap();
+                    check_key(&server, &path, public.clone(), phrase);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_interactive_answers_one_hidden_prompt() {
+        let ask = |shown: bool| ("Password: ".into(), shown);
+        let hidden = || vec![ask(false)];
+        for (questions, accepted, answers) in [
+            (vec![hidden()], true, 1),
+            (vec![hidden(), vec![]], true, 2),
+            (vec![vec![ask(true)]], false, 0),
+            (vec![vec![ask(false), ask(false)]], false, 0),
+            (vec![hidden(), hidden()], false, 1),
+        ] {
+            let server = TestServer::with_config(
+                |config| config.methods = [MethodKind::KeyboardInteractive][..].into(),
+                |_, _| None,
+            );
+            *server.shared.questions.lock().unwrap() = questions;
+            let target = server.target(password(PASS));
+            let result = SshClient::open(&target, Some(&server.fingerprint), &GO);
+            let status = result.err().map_or(Status::Ok, |error| error.status);
+            let expected = if accepted {
+                Status::Ok
+            } else {
+                Status::AuthFailed
+            };
+            assert_eq!(status, expected);
+            let logins = server.logins();
+            assert_eq!(logins.len(), answers, "{logins:?}");
+            assert!(!logins.iter().any(|login| login.starts_with("password")));
+        }
+    }
+
+    #[test]
+    fn old_servers() {
+        let old_kex = [
+            kex::ECDH_SHA2_NISTP256,
+            kex::ECDH_SHA2_NISTP384,
+            kex::ECDH_SHA2_NISTP521,
+            kex::DH_G16_SHA512,
+            kex::DH_G18_SHA512,
+            kex::DH_GEX_SHA1,
+            kex::DH_G14_SHA1,
+            kex::DH_G1_SHA1,
+        ];
+        for name in old_kex {
+            let server = TestServer::with_config(
+                |config| {
+                    config.preferred.kex = vec![name].into();
+                    config.preferred.mac = vec![mac::HMAC_SHA1].into();
+                    config.preferred.cipher = vec![russh::cipher::AES_128_CTR].into();
+                },
+                |_, _| None,
+            );
+            server.add("/a", "abc");
+            assert_eq!(server.connect().stat("/a").unwrap().size, 3, "{name:?}");
+        }
+        // Never preferred: every newer algorithm comes first.
+        let ours = algorithms();
+        let place = |name| ours.kex.iter().position(|k| *k == name).unwrap();
+        assert!(place(kex::DH_G14_SHA256) < place(old_kex[0]));
+        assert!(old_kex.is_sorted_by_key(|name| place(*name)));
+        assert_eq!(
+            ours.mac[ours.mac.len() - 2..],
+            [mac::HMAC_SHA1_ETM, mac::HMAC_SHA1]
+        );
+    }
+
+    #[test]
+    fn sha1_signatures_are_the_last_resort() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("rsa");
+        let public = make_key(&path, "", KEY_TYPES[4].1);
+        let rsa = |hash| russh::keys::Algorithm::Rsa { hash };
+        let old = |config: &mut russh::server::Config| {
+            // An old server has no extension that names its signature algorithms.
+            let kex = &mut config.preferred.kex;
+            kex.to_mut()
+                .retain(|k| *k != kex::EXTENSION_SUPPORT_AS_SERVER);
+            let host_key = config.keys[0].algorithm();
+            config.preferred.key = vec![host_key, rsa(None)].into();
+        };
+        let server = TestServer::with_config(old, |_, _| None);
+        check_key(&server, &path, public.clone(), "");
+        assert_eq!(server.logins().last().unwrap(), &format!("ssh-rsa {USER}"));
+        let named = |config: &mut russh::server::Config| {
+            let host_key = config.keys[0].algorithm();
+            config.preferred.key = vec![host_key, rsa(None)].into();
+        };
+        let server = TestServer::with_config(named, |_, _| None);
+        check_key(&server, &path, public, "");
+    }
+
+    /// Waits for the server to hold back an answer, then cancels.
+    fn cancel_when_stalled(server: &TestServer, cancel: &AtomicBool) {
+        while server.shared.waiting.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        cancel.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn cancelling_ends_calls_to_a_stalled_server() {
+        let server = quiet_server();
+        server.add("/a", pattern(100_000));
+        let client = server.connect();
+        type Call = fn(&SshClient, &RemoteFile) -> bool;
+        let calls: [Call; 4] = [
+            |client, _| client.list_dir("/").is_err(),
+            |client, _| client.stat("/a").is_err(),
+            |client, _| client.open_file("/a").is_err(),
+            |_, file| file.read_at(0, &mut [0; 70_000]).is_err(),
+        ];
+        for call in calls {
+            let cancel = AtomicBool::new(false);
+            let start = Instant::now();
+            client.with_cancel(&cancel, |client| {
+                let file = client.open_file("/a").unwrap();
+                server.shared.stalled.store(true, Ordering::SeqCst);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| cancel_when_stalled(&server, &cancel));
+                    assert!(call(client, &file));
+                });
+            });
+            assert!(start.elapsed() < Duration::from_secs(5));
+            server.shared.stalled.store(false, Ordering::SeqCst);
+            server.shared.waiting.store(0, Ordering::SeqCst);
+            assert!(client.stat("/a").is_ok()); // the session survived
+        }
+    }
+
+    #[test]
+    fn a_stalled_server_times_out() {
+        let limits = Limits {
+            session: Duration::from_millis(200),
+            exec_idle: Duration::from_millis(200),
+        };
+        let server = quiet_server();
+        server.add("/a", "a");
+        let target = server.target(password(PASS));
+        let open = || SshClient::open_with(&target, Some(&server.fingerprint), &GO, limits);
+
+        let client = open().unwrap();
+        let idle = client.exec("hang", b"", &mut |_| {}, &GO).unwrap_err();
+        assert_eq!(idle.message, "Command timed out");
+        let file = client.open_file("/a").unwrap();
+        server.shared.stalled.store(true, Ordering::SeqCst);
+        let error = file.read_at(0, &mut [0]).unwrap_err();
+        assert!(error.to_string().contains("timeout"), "{error}");
+        // The session is given up, so the next calls do not wait.
+        assert_eq!(client.list_dir("/"), Err(SshError::cancelled()));
+
+        let error = open().err().unwrap();
+        assert_eq!(error.message, "The server stopped answering");
+        assert_eq!(error.status, Status::ConnectFailed);
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut target = target.clone();
+        target.port = silent.local_addr().unwrap().port();
+        let error = SshClient::open_with(&target, None, &GO, limits)
+            .err()
+            .unwrap();
+        assert!(error.message.contains("timeout"), "{error}");
+        assert_eq!(LIMITS.session, Duration::from_secs(30));
+        assert_eq!(LIMITS.exec_idle, Duration::from_secs(120));
     }
 
     #[test]
