@@ -1,25 +1,16 @@
 //! Tags, embedded lyrics and embedded pictures of audio files, read through any seekable reader.
 //!
 //! The reader may be a remote file, so everything is found by seeking and all sizes from the file are bounded.
-//! lofty decodes ID3v2 frames, FLAC and Ogg. MP4 boxes, the MPEG header and WAV are read here: lofty requires an
-//! `ftyp` box, does not know segment indexes and may search a whole damaged file for a frame header.
+//! The parsers are written by hand because a damaged file has to keep everything that was read before the damage.
 
-use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 
-use lofty::config::{ParseOptions, ParsingMode};
-use lofty::file::AudioFile;
-use lofty::flac::FlacFile;
-use lofty::id3::v2::{
-    AttachedPictureFrame, ExtendedTextFrame, FrameFlags, FrameId, Id3v2Version,
-    TextInformationFrame, UnsynchronizedTextFrame,
-};
-use lofty::ogg::tag::VorbisComments;
-use lofty::ogg::{OggPictureStorage, OpusFile, VorbisFile};
+use flate2::read::ZlibDecoder;
 
 use crate::grouping::music_brainz_ids;
 use crate::model::Track;
+use crate::scan_local::decode_path;
 
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
@@ -40,6 +31,8 @@ pub const FOLDER_COVER_NAMES: [&str; 9] = [
 const MAX_TAG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LYRICS_BYTES: u64 = 1024 * 1024;
 const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
+/// The longest Ogg page is a little shorter.
+const OGG_TAIL_BYTES: u64 = 64 * 1024;
 const MAX_SECONDS: u64 = 1_000_000;
 
 pub fn is_music_file_name(name: &str) -> bool {
@@ -78,7 +71,7 @@ pub fn read_track(reader: &mut dyn ReadSeek, path: &str) -> Track {
         extension @ ("mp3" | "aac") => read_mp3(reader, size, extension == "mp3", &mut track),
         "m4a" | "alac" => read_mp4(&mut Boxes::new(reader, size), 0, size, 0, &mut track),
         "wav" => read_wav(reader, size, &mut track),
-        "ogg" | "opus" => read_ogg(reader, &mut track),
+        "ogg" | "opus" => read_ogg(reader, size, &mut track),
         _ => None,
     };
     if track.artist.is_empty() {
@@ -97,15 +90,20 @@ pub fn read_track(reader: &mut dyn ReadSeek, path: &str) -> Track {
 /// `read_track` for a local file, with the exact duration of a fragmented MP4. A file that cannot be opened gives a
 /// track without audio properties, so the next scan reads it again.
 pub fn read_local_track(path: &str) -> Track {
-    let Ok(file) = File::open(path) else {
+    let file_path = decode_path(path);
+    let shown = file_path.to_string_lossy();
+    let Ok(file) = File::open(&file_path) else {
         return Track {
             path: path.to_owned(),
-            title: file_stem(path).to_owned(),
+            title: file_stem(&shown).to_owned(),
             ..Track::default()
         };
     };
     let mut reader = BufReader::new(file);
-    let mut track = read_track(&mut reader, path);
+    let mut track = Track {
+        path: path.to_owned(),
+        ..read_track(&mut reader, &shown)
+    };
     if is_mp4(path) {
         let size = stream_size(&mut reader).unwrap_or(0);
         if let Some(ms) = indexed_mp4_duration_ms(&mut reader, size) {
@@ -119,73 +117,53 @@ pub fn read_local_track(path: &str) -> Track {
 
 /// Lyrics from ID3v2 USLT, a Vorbis comment of a FLAC file or the MP4 lyrics item.
 pub fn embedded_lyrics(reader: &mut dyn ReadSeek, path: &str) -> Option<String> {
-    let text = match suffix(path).as_str() {
-        "mp3" => {
-            return id3_frames(
-                reader,
-                |id| id == b"USLT",
-                MAX_LYRICS_BYTES,
-                |_, body, version| {
-                    let frame = UnsynchronizedTextFrame::parse(
-                        &mut &body[..],
-                        ParsingMode::BestAttempt,
-                        FrameFlags::default(),
-                        version,
-                    );
-                    let text = frame.ok()??.content.into_owned();
-                    (!text.trim().is_empty()).then_some(text)
-                },
-            );
-        }
-        "flac" => {
-            let options = tag_options().read_properties(false);
-            let flac = FlacFile::read_from(&mut Budget::rewound(reader)?, options).ok()?;
-            let is_lyrics = |key: &str| {
-                ["LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS"]
+    let filled = |text: &str| (!text.trim().is_empty()).then(|| text.to_owned());
+    match suffix(path).as_str() {
+        "mp3" => id3_frames(
+            reader,
+            |id| id == b"USLT",
+            MAX_LYRICS_BYTES,
+            |_, body, _| {
+                // The encoding, a language and a description come before the text.
+                let text = id3_text(*body.first()?, body.get(4..)?);
+                let text = text.split_once('\0').map_or(&*text, |(_, text)| text);
+                filled(text.trim_end_matches('\0'))
+            },
+        ),
+        "flac" => flac_blocks(
+            reader,
+            |kind| kind == FLAC_COMMENTS,
+            |_, block| {
+                vorbis_comments(block)
                     .iter()
-                    .any(|name| key.eq_ignore_ascii_case(name))
-            };
-            flac.vorbis_comments()?
-                .items()
-                .find(|(key, value)| is_lyrics(key) && !value.trim().is_empty())?
-                .1
-                .to_owned()
-        }
+                    .filter(|(key, _)| {
+                        matches!(&**key, "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED LYRICS")
+                    })
+                    .find_map(|(_, value)| filled(value))
+            },
+        ),
         "m4a" | "alac" => {
             let bytes = mp4_item(reader, *b"\xa9lyr", MAX_LYRICS_BYTES)?;
-            String::from_utf8_lossy(&bytes).into_owned()
+            Some(utf8_text(&bytes))
         }
-        _ => return None,
-    };
-    Some(text)
+        _ => None,
+    }
 }
 
-/// The encoded bytes of the first embedded cover picture.
+/// The encoded bytes of the first usable embedded cover picture.
 pub fn embedded_picture(reader: &mut dyn ReadSeek, path: &str) -> Option<Vec<u8>> {
     match suffix(path).as_str() {
         "mp3" | "aac" => id3_frames(
             reader,
             |id| id == b"APIC",
             MAX_PICTURE_BYTES,
-            |_, body, version| {
-                let frame = AttachedPictureFrame::parse(
-                    &mut &body[..],
-                    ParsingMode::BestAttempt,
-                    FrameFlags::default(),
-                    version,
-                );
-                let data = frame.ok()?.picture.data().to_vec();
-                (!data.is_empty()).then_some(data)
-            },
+            |_, body, version| id3_picture(body, version).map(<[u8]>::to_vec),
         ),
-        "flac" => {
-            let options = ParseOptions::new().read_tags(false).read_properties(false);
-            let mut budget = Budget::rewound(reader)?;
-            budget.left = 3 * MAX_PICTURE_BYTES;
-            let flac = FlacFile::read_from(&mut budget, options).ok()?;
-            let data = flac.pictures().first()?.0.data();
-            (!data.is_empty() && data.len() as u64 <= MAX_PICTURE_BYTES).then(|| data.to_vec())
-        }
+        "flac" => flac_blocks(
+            reader,
+            |kind| kind == FLAC_PICTURE,
+            |_, block| flac_picture(block).map(<[u8]>::to_vec),
+        ),
         "m4a" | "alac" => mp4_item(reader, *b"covr", MAX_PICTURE_BYTES),
         _ => None,
     }
@@ -239,11 +217,15 @@ fn stream_size(reader: &mut dyn ReadSeek) -> Option<u64> {
     reader.seek(SeekFrom::End(0)).ok()
 }
 
-/// Exactly `length` bytes from the current position. The buffer grows with the data that really exists.
-fn read_bytes(reader: &mut dyn ReadSeek, length: u64) -> Option<Vec<u8>> {
+/// `length` bytes from the current position, or less at the end. The buffer grows with the data that really exists.
+fn read_up_to(reader: &mut dyn ReadSeek, length: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     Read::take(reader, length).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == length).then_some(bytes)
+    Some(bytes)
+}
+
+fn read_bytes(reader: &mut dyn ReadSeek, length: u64) -> Option<Vec<u8>> {
+    read_up_to(reader, length).filter(|bytes| bytes.len() as u64 == length)
 }
 
 fn read_bytes_at(reader: &mut dyn ReadSeek, pos: u64, length: u64) -> Option<Vec<u8>> {
@@ -265,6 +247,10 @@ fn le32(bytes: &[u8], at: usize) -> Option<u32> {
     be32(bytes, at).map(u32::swap_bytes)
 }
 
+fn le64(bytes: &[u8], at: usize) -> Option<u64> {
+    be64(bytes, at).map(u64::swap_bytes)
+}
+
 fn sync_safe(bytes: &[u8], at: usize) -> Option<u32> {
     let packed = be32(bytes, at)?;
     (packed & 0x8080_8080 == 0).then(|| {
@@ -275,48 +261,6 @@ fn sync_safe(bytes: &[u8], at: usize) -> Option<u32> {
     })
 }
 
-/// Fails reads after a number of bytes, so a damaged file cannot make lofty read all of a remote file.
-struct Budget<'a> {
-    inner: &'a mut dyn ReadSeek,
-    left: u64,
-}
-
-impl<'a> Budget<'a> {
-    fn rewound(inner: &'a mut dyn ReadSeek) -> Option<Self> {
-        inner.rewind().ok()?;
-        Some(Self {
-            inner,
-            left: MAX_TAG_BYTES + 256 * 1024,
-        })
-    }
-}
-
-impl Read for Budget<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.left == 0 && !buffer.is_empty() {
-            return Err(io::Error::other("tag read budget exhausted"));
-        }
-        let length = buffer
-            .len()
-            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
-        let count = self.inner.read(&mut buffer[..length])?;
-        self.left -= count as u64;
-        Ok(count)
-    }
-}
-
-impl Seek for Budget<'_> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
-
-fn tag_options() -> ParseOptions {
-    ParseOptions::new()
-        .read_cover_art(false)
-        .implicit_conversions(false)
-}
-
 /// The text up to the first NUL, trimmed.
 fn clean(text: &str) -> &str {
     text.split('\0').next().unwrap_or_default().trim()
@@ -324,6 +268,34 @@ fn clean(text: &str) -> &str {
 
 fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
+/// Text that should be UTF-8. Without a single valid multi-byte character it is Latin-1 in truth.
+fn utf8_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let is_utf8 = |c| c > '\x7f' && c != char::REPLACEMENT_CHARACTER;
+    if text.contains(char::REPLACEMENT_CHARACTER) && !text.contains(is_utf8) {
+        return latin1(bytes);
+    }
+    text.into_owned()
+}
+
+/// Every string of a text may start with its own byte order mark.
+fn utf16_text(bytes: &[u8], mut big_endian: bool) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for &pair in bytes.as_chunks::<2>().0 {
+        let unit = if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        };
+        match unit {
+            0xfeff => {}
+            0xfffe => big_endian = !big_endian,
+            _ => units.push(unit),
+        }
+    }
+    String::from_utf16_lossy(&units)
 }
 
 fn set_if_empty(field: &mut String, value: &str) {
@@ -387,51 +359,91 @@ fn add_mbids(track: &mut Track, description: &str, text: &str) {
     }
 }
 
-/// Calls `visit` with the wanted ID3v2.3/2.4 frames until it returns a value; other frames are skipped by seeking.
-/// Transformed tags and frames (unsynchronisation, compression, encryption) are not supported.
+/// Takes out the zero bytes that unsynchronisation put after each 0xff.
+fn synchronised(bytes: &[u8]) -> Vec<u8> {
+    let mut last = 0;
+    let mut kept = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        if last != 0xff || byte != 0 {
+            kept.push(byte);
+        }
+        last = byte;
+    }
+    kept
+}
+
+/// The ID3v2.3 name of an ID3v2.2 frame.
+fn long_frame_id(id: &[u8]) -> [u8; 4] {
+    *match id {
+        b"TT2" => b"TIT2",
+        b"TAL" => b"TALB",
+        b"TP1" => b"TPE1",
+        b"TP2" => b"TPE2",
+        b"TYE" => b"TYER",
+        b"TRK" => b"TRCK",
+        b"TXX" => b"TXXX",
+        b"ULT" => b"USLT",
+        b"PIC" => b"APIC",
+        _ => b"\0\0\0\0",
+    }
+}
+
+/// Calls `visit` with the wanted ID3v2 frames and the major version until it returns a value; other frames are skipped
+/// by seeking. Encrypted frames are left out: the tag does not say how to decrypt them.
 fn id3_frames<T>(
     reader: &mut dyn ReadSeek,
-    wanted: impl Fn(&[u8]) -> bool,
+    wanted: impl Fn(&[u8; 4]) -> bool,
     max_length: u64,
-    mut visit: impl FnMut(&[u8], &[u8], Id3v2Version) -> Option<T>,
+    mut visit: impl FnMut(&[u8; 4], &[u8], u8) -> Option<T>,
 ) -> Option<T> {
     let header = read_bytes_at(reader, 0, 10)?;
-    let version = match (header.starts_with(b"ID3"), header[3]) {
-        (true, 3) => Id3v2Version::V3,
-        (true, 4) => Id3v2Version::V4,
-        _ => return None,
-    };
-    let length_at = |bytes: &[u8], at| match version {
-        Id3v2Version::V4 => sync_safe(bytes, at),
-        _ => be32(bytes, at),
-    };
-    let end = u64::from(sync_safe(&header, 6)?) + 10;
-    let mut pos = 10;
-    if header[5] & 0x80 != 0 {
+    let (version, flags) = (header[3], header[5]);
+    if !header.starts_with(b"ID3") || !(2..=4).contains(&version) {
         return None;
     }
-    if header[5] & 0x40 != 0 {
-        let length = u64::from(length_at(&read_bytes(reader, 4)?, 0)?);
-        // The ID3v2.3 size does not count its own four bytes.
-        pos += if version == Id3v2Version::V4 {
-            length
-        } else {
-            length + 4
+    let length = u64::from(sync_safe(&header, 6)?);
+    let unsynchronised = flags & 0x80 != 0;
+    let mut restored;
+    let (reader, mut pos, end): (&mut dyn ReadSeek, u64, u64) = if unsynchronised && version < 4 {
+        // The frame sizes count the original bytes, so nothing can be skipped in the file itself.
+        let tag = read_up_to(reader, length.min(MAX_TAG_BYTES + MAX_PICTURE_BYTES))?;
+        restored = Cursor::new(synchronised(&tag));
+        let end = restored.get_ref().len() as u64;
+        (&mut restored, 0, end)
+    } else {
+        (reader, 10, length + 10)
+    };
+    let length_at = |bytes: &[u8], at| match version {
+        4 => sync_safe(bytes, at),
+        _ => be32(bytes, at),
+    };
+    if flags & 0x40 != 0 {
+        let length = u64::from(length_at(&read_bytes_at(reader, pos, 4)?, 0)?);
+        pos += match version {
+            4 if length >= 4 => length,
+            3 => length + 4, // does not count its own four bytes
+            _ => return None,
         };
-        if pos < 14 {
-            return None;
-        }
     }
-    while pos + 10 <= end {
-        let frame = read_bytes_at(reader, pos, 10)?;
-        let length = u64::from(length_at(&frame, 4)?);
-        pos += 10;
-        if frame[0] == 0 || length == 0 || length > end - pos {
+    let head_length = if version == 2 { 6 } else { 10 };
+    while pos + head_length <= end {
+        let head = read_bytes_at(reader, pos, head_length)?;
+        let (id, length, format) = if version == 2 {
+            let length = u32::from_be_bytes([0, head[3], head[4], head[5]]);
+            (long_frame_id(&head[..3]), length, 0)
+        } else {
+            let id = [head[0], head[1], head[2], head[3]];
+            (id, length_at(&head, 4)?, head[9])
+        };
+        let length = u64::from(length);
+        pos += head_length;
+        if head[0] == 0 || length == 0 || length > end - pos {
             return None;
         }
-        let id = &frame[..4];
-        if frame[9] == 0 && length <= max_length && wanted(id) {
-            let found = visit(id, &read_bytes(reader, length)?, version);
+        if length <= max_length && wanted(&id) {
+            let body = read_bytes(reader, length)?;
+            let body = plain_frame(body, version, format, unsynchronised, max_length);
+            let found = body.and_then(|body| visit(&id, &body, version));
             if found.is_some() {
                 return found;
             }
@@ -441,37 +453,84 @@ fn id3_frames<T>(
     None
 }
 
-/// All strings of a text frame, separated by NUL.
-fn id3_text(body: &[u8], version: Id3v2Version) -> String {
-    TextInformationFrame::parse(
-        &mut &body[..],
-        ParsingMode::BestAttempt,
-        FrameId::Valid(Cow::Borrowed("TIT2")),
-        FrameFlags::default(),
-        version,
-    )
-    .ok()
-    .flatten()
-    .map(|frame| frame.value.into_owned())
-    .unwrap_or_default()
+/// Undoes what the format flags of a frame say was done to it.
+fn plain_frame(
+    mut body: Vec<u8>,
+    version: u8,
+    format: u8,
+    unsynchronised: bool,
+    max_length: u64,
+) -> Option<Vec<u8>> {
+    let has = |flag| format & flag != 0;
+    let (grouped, compressed, encrypted, sized) = match version {
+        4 => (has(0x40), has(0x08), has(0x04), has(0x01)),
+        _ => (has(0x20), has(0x80), has(0x40), has(0x80)),
+    };
+    if encrypted {
+        return None;
+    }
+    if version == 4 && (unsynchronised || has(0x02)) {
+        body = synchronised(&body);
+    }
+    let extra = usize::from(grouped) + if sized { 4 } else { 0 };
+    let body = body.split_off(extra.min(body.len()));
+    if !compressed {
+        return Some(body);
+    }
+    let mut plain = Vec::new();
+    // What a damaged stream gave before the damage counts.
+    let _ = ZlibDecoder::new(&body[..])
+        .take(max_length)
+        .read_to_end(&mut plain);
+    Some(plain)
 }
 
-fn read_id3_frame(track: &mut Track, id: &[u8], body: &[u8], version: Id3v2Version) {
+/// All strings of a frame, separated by NUL.
+fn id3_text(encoding: u8, bytes: &[u8]) -> String {
+    match encoding {
+        0 => latin1(bytes),
+        1 | 2 => utf16_text(bytes, encoding == 2),
+        _ => utf8_text(bytes),
+    }
+}
+
+/// The image data of an APIC or PIC frame, `None` when it is only a link.
+fn id3_picture(body: &[u8], version: u8) -> Option<&[u8]> {
+    let (encoding, rest) = body.split_first()?;
+    let zero = |bytes: &[u8]| bytes.iter().position(|&byte| byte == 0);
+    let (format, rest) = if version == 2 {
+        rest.split_at_checked(3)?
+    } else {
+        let end = zero(rest)?;
+        (&rest[..end], &rest[end + 1..])
+    };
+    let rest = rest.get(1..)?;
+    let data = if matches!(encoding, 1 | 2) {
+        let end = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|unit| *unit == [0, 0])?;
+        &rest[2 * end + 2..]
+    } else {
+        &rest[zero(rest)? + 1..]
+    };
+    (format != b"-->" && !data.is_empty()).then_some(data)
+}
+
+fn read_id3_frame(track: &mut Track, id: &[u8; 4], body: &[u8], version: u8) {
+    let Some((&encoding, text)) = body.split_first() else {
+        return;
+    };
+    let text = id3_text(encoding, text);
     if id == b"TXXX" {
-        let frame = ExtendedTextFrame::parse(
-            &mut &body[..],
-            ParsingMode::BestAttempt,
-            FrameFlags::default(),
-            version,
-        );
-        if let Ok(Some(frame)) = frame {
-            add_mbids(track, &frame.description, &frame.content);
+        if let Some((description, value)) = text.split_once('\0') {
+            add_mbids(track, description, value);
         }
         return;
     }
-    let text = id3_text(body, version);
     // Only ID3v2.4 defines several values in one text frame.
-    let values = if version == Id3v2Version::V4 {
+    let values = if version == 4 {
         text.split('\0').map(str::trim).collect()
     } else {
         vec![clean(&text)]
@@ -485,10 +544,18 @@ fn read_id3_frame(track: &mut Track, id: &[u8], body: &[u8], version: Id3v2Versi
             &mut track.album_artist_values,
             values,
         ),
-        b"TDRC" | b"TYER" if track.year == 0 => track.year = parse_tag_year(&text),
+        b"TDRC" | b"TYER" if track.year == 0 => track.year = parse_tag_year(clean(&text)),
         b"TRCK" if track.number == 0 => track.number = parse_track_number(clean(&text)),
         _ => {}
     }
+}
+
+/// The length of a leading ID3v2 tag.
+fn id3_length(reader: &mut dyn ReadSeek) -> u64 {
+    read_bytes_at(reader, 0, 10)
+        .filter(|header| header.starts_with(b"ID3"))
+        .and_then(|header| sync_safe(&header, 6))
+        .map_or(0, |length| 10 + u64::from(length))
 }
 
 fn read_mp3(
@@ -512,10 +579,7 @@ fn read_mp3(
         },
     );
     if has_mpeg_header {
-        let tag_end = read_bytes_at(reader, 0, 10)
-            .filter(|header| header.starts_with(b"ID3"))
-            .and_then(|header| sync_safe(&header, 6))
-            .map_or(0, |length| 10 + u64::from(length));
+        let tag_end = id3_length(reader);
         read_mpeg_properties(reader, tag_end, size, track);
     }
 
@@ -598,12 +662,38 @@ fn read_mpeg_properties(
     None
 }
 
-fn read_vorbis_comments(comments: &VorbisComments, track: &mut Track) {
+/// The fields with their names in upper case, up to the first one that is cut off.
+fn vorbis_comments(block: &[u8]) -> Vec<(String, String)> {
+    fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let length = usize::try_from(le32(rest, 0)?).ok()?;
+        let (field, after) = rest[4..].split_at_checked(length)?;
+        *rest = after;
+        Some(field)
+    }
+    let mut rest = block;
+    let mut comments = Vec::new();
+    let Some(count) = field(&mut rest).and_then(|_vendor| le32(rest, 0)) else {
+        return comments;
+    };
+    rest = &rest[4..];
+    for _ in 0..count {
+        let Some(comment) = field(&mut rest) else {
+            break;
+        };
+        if let Some(at) = comment.iter().position(|&byte| byte == b'=') {
+            let key = utf8_text(&comment[..at]).to_ascii_uppercase();
+            comments.push((key, utf8_text(&comment[at + 1..])));
+        }
+    }
+    comments
+}
+
+fn read_vorbis_comments(block: &[u8], track: &mut Track) {
+    let comments = vorbis_comments(block);
     let mut artists = Vec::new();
     let mut album_artists = Vec::new();
-    let mut album_artist_key: Option<String> = None;
-    for (key, value) in comments.items() {
-        let key = key.to_ascii_uppercase();
+    let mut album_artist_key = None;
+    for (key, value) in &comments {
         let value = clean(value);
         match key.as_str() {
             "TITLE" => set_if_empty(&mut track.title, value),
@@ -611,13 +701,13 @@ fn read_vorbis_comments(comments: &VorbisComments, track: &mut Track) {
             "ARTIST" => artists.push(value),
             "ALBUMARTIST" | "ALBUM ARTIST" | "ALBUM_ARTIST" => {
                 // One spelling of the key only.
-                if *album_artist_key.get_or_insert_with(|| key.clone()) == key {
+                if *album_artist_key.get_or_insert(key) == key {
                     album_artists.push(value);
                 }
             }
             "DATE" if track.year == 0 => track.year = parse_tag_year(value),
             "TRACKNUMBER" if track.number == 0 => track.number = parse_track_number(value),
-            _ => add_mbids(track, &key, value),
+            _ => add_mbids(track, key, value),
         }
     }
     assign_credit(&mut track.artist, &mut track.artist_values, artists);
@@ -628,40 +718,142 @@ fn read_vorbis_comments(comments: &VorbisComments, track: &mut Track) {
     );
 }
 
+const FLAC_STREAM_INFO: u8 = 0;
+const FLAC_COMMENTS: u8 = 4;
+const FLAC_PICTURE: u8 = 6;
+
+/// Calls `visit` with the wanted metadata blocks until it returns a value; other blocks are skipped by seeking.
+fn flac_blocks<T>(
+    reader: &mut dyn ReadSeek,
+    wanted: impl Fn(u8) -> bool,
+    mut visit: impl FnMut(u8, &[u8]) -> Option<T>,
+) -> Option<T> {
+    let mut pos = id3_length(reader);
+    if read_bytes_at(reader, pos, 4)? != b"fLaC" {
+        return None;
+    }
+    pos += 4;
+    for _ in 0..4096 {
+        let header = read_bytes_at(reader, pos, 4)?;
+        let (kind, last) = (header[0] & 0x7f, header[0] & 0x80 != 0);
+        let length = u64::from(be32(&header, 0)? & 0xff_ffff);
+        if wanted(kind) {
+            // A block that is cut off is visited too.
+            let block = read_up_to(reader, length.min(MAX_PICTURE_BYTES + 64 * 1024))?;
+            let found = visit(kind, &block);
+            if found.is_some() {
+                return found;
+            }
+        }
+        if last {
+            break;
+        }
+        pos += 4 + length;
+    }
+    None
+}
+
+fn flac_picture(block: &[u8]) -> Option<&[u8]> {
+    let sized = |at: usize| {
+        let end = (at + 4).checked_add(usize::try_from(be32(block, at)?).ok()?)?;
+        Some((block.get(at + 4..end)?, end))
+    };
+    let (format, end) = sized(4)?;
+    let (_description, end) = sized(end)?;
+    let (data, _) = sized(end + 16)?; // after the dimensions
+    let usable = format != b"-->" && !data.is_empty() && data.len() as u64 <= MAX_PICTURE_BYTES;
+    usable.then_some(data)
+}
+
 fn read_flac(reader: &mut dyn ReadSeek, track: &mut Track) -> Option<()> {
-    let flac = FlacFile::read_from(&mut Budget::rewound(reader)?, tag_options()).ok()?;
-    track.lossless = true;
-    track.sample_rate = flac.properties().sample_rate();
-    let seconds = (flac.properties().duration().as_millis() as u64 + 500) / 1000;
+    flac_blocks(
+        reader,
+        |kind| matches!(kind, FLAC_STREAM_INFO | FLAC_COMMENTS),
+        |kind, block| {
+            if kind == FLAC_COMMENTS {
+                read_vorbis_comments(block, track);
+            } else if let Some(packed) = be64(block, 10) {
+                // 20 bits sample rate, 8 bits format, 36 bits sample count.
+                let rate = packed >> 44;
+                track.lossless = true;
+                track.sample_rate = rate as u32;
+                let samples = (packed & 0xf_ffff_ffff) + rate / 2;
+                let seconds = samples.checked_div(rate).unwrap_or(0);
+                if seconds < MAX_SECONDS {
+                    track.duration_secs = seconds as u32;
+                }
+            }
+            None
+        },
+    )
+}
+
+/// The first two packets of the first Opus or Vorbis stream and its serial number. A damaged second packet has what
+/// came before the damage.
+fn ogg_headers(reader: &mut dyn ReadSeek) -> Option<(u32, [Vec<u8>; 2])> {
+    let mut packets = [Vec::new(), Vec::new()];
+    let mut current = 0;
+    let mut stream = None;
+    let mut pos = 0;
+    while pos < MAX_TAG_BYTES
+        && let Some(header) = read_bytes_at(reader, pos, 27)
+        && header.starts_with(b"OggS")
+        && let Some(lacing) = read_bytes(reader, u64::from(header[26]))
+    {
+        let length = lacing.iter().map(|&n| u64::from(n)).sum();
+        let body = read_up_to(reader, length)?;
+        pos += 27 + lacing.len() as u64 + length;
+        let serial = le32(&header, 14)?;
+        if stream.is_none() && (body.starts_with(b"OpusHead") || body.starts_with(b"\x01vorbis")) {
+            stream = Some(serial);
+        }
+        if stream != Some(serial) {
+            continue;
+        }
+        let mut rest = &body[..];
+        for n in lacing {
+            let (part, after) = rest.split_at(rest.len().min(n.into()));
+            packets[current].extend_from_slice(part);
+            rest = after;
+            if n < 255 {
+                current += 1;
+                if current == packets.len() {
+                    return Some((serial, packets));
+                }
+            }
+        }
+    }
+    Some((stream?, packets))
+}
+
+fn read_ogg(reader: &mut dyn ReadSeek, size: u64, track: &mut Track) -> Option<()> {
+    let (serial, [head, comments]) = ogg_headers(reader)?;
+    let (pre_skip, signature) = if head.starts_with(b"OpusHead") {
+        // Opus always decodes at 48 kHz; the header only names the rate of the original.
+        track.sample_rate = 48_000;
+        let skip = head
+            .get(10..12)
+            .map_or(0, |skip| u16::from_le_bytes([skip[0], skip[1]]));
+        (u64::from(skip), &b"OpusTags"[..])
+    } else {
+        track.sample_rate = le32(&head, 12).unwrap_or(0);
+        (0, &b"\x03vorbis"[..])
+    };
+    read_vorbis_comments(comments.strip_prefix(signature).unwrap_or_default(), track);
+
+    // The last page of the stream tells the number of samples.
+    let tail_length = size.min(OGG_TAIL_BYTES);
+    let tail = read_bytes_at(reader, size - tail_length, tail_length)?;
+    let samples = (0..tail.len()).rev().find_map(|at| {
+        let page = tail[at..].strip_prefix(b"OggS\0")?;
+        let samples = le64(page, 1).filter(|samples| *samples != u64::MAX)?;
+        (le32(page, 9)? == serial).then_some(samples)
+    })?;
+    let samples = samples.saturating_sub(pre_skip);
+    let seconds = samples.checked_div(u64::from(track.sample_rate))?;
     if seconds < MAX_SECONDS {
         track.duration_secs = seconds as u32;
     }
-    read_vorbis_comments(flac.vorbis_comments()?, track);
-    Some(())
-}
-
-fn read_ogg(reader: &mut dyn ReadSeek, track: &mut Track) -> Option<()> {
-    let start = read_bytes_at(reader, 0, 64)?;
-    let mut reader = Budget::rewound(reader)?;
-    let (comments, sample_rate, duration);
-    let (opus, vorbis);
-    if start.windows(8).any(|bytes| bytes == b"OpusHead") {
-        opus = OpusFile::read_from(&mut reader, tag_options()).ok()?;
-        comments = opus.vorbis_comments();
-        // Opus always decodes at 48 kHz; the header only names the rate of the original.
-        sample_rate = 48_000;
-        duration = opus.properties().duration();
-    } else {
-        vorbis = VorbisFile::read_from(&mut reader, tag_options()).ok()?;
-        comments = vorbis.vorbis_comments();
-        sample_rate = vorbis.properties().sample_rate();
-        duration = vorbis.properties().duration();
-    }
-    track.sample_rate = sample_rate;
-    if duration.as_secs() < MAX_SECONDS {
-        track.duration_secs = duration.as_secs() as u32;
-    }
-    read_vorbis_comments(comments, track);
     Some(())
 }
 
@@ -812,8 +1004,8 @@ fn read_mp4(
 
 fn read_mp4_item(boxes: &mut Boxes, item: &Mp4Box, track: &mut Track) -> Option<()> {
     let mut pos = item.inner;
-    loop {
-        let data = boxes.next(pos, item.end)?;
+    let mut credits = Vec::new();
+    while let Some(data) = boxes.next(pos, item.end) {
         pos = data.end;
         // Type and locale come before the value.
         if &data.kind != b"data" || !(8..=65536 + 8).contains(&(data.end - data.inner)) {
@@ -826,18 +1018,28 @@ fn read_mp4_item(boxes: &mut Boxes, item: &Mp4Box, track: &mut Track) -> Option<
             }
             return Some(());
         }
-        let text = String::from_utf8_lossy(&payload);
+        let text = utf8_text(&payload);
         let text = clean(&text);
         match &item.kind {
+            // Several artists are several values of one item.
+            b"\xa9ART" | b"aART" => {
+                credits.push(text.to_owned());
+                continue;
+            }
             b"\xa9nam" => set_if_empty(&mut track.title, text),
-            b"\xa9ART" => set_if_empty(&mut track.artist, text),
-            b"aART" => set_if_empty(&mut track.album_artist, text),
             b"\xa9alb" => set_if_empty(&mut track.album, text),
             b"\xa9day" if track.year == 0 => track.year = parse_tag_year(text),
             _ => {}
         }
         return Some(());
     }
+    let (credit, values) = if &item.kind == b"aART" {
+        (&mut track.album_artist, &mut track.album_artist_values)
+    } else {
+        (&mut track.artist, &mut track.artist_values)
+    };
+    assign_credit(credit, values, credits.iter().map(String::as_str));
+    Some(())
 }
 
 /// A freeform item has a mean, a name and one or more data boxes.
@@ -853,10 +1055,10 @@ fn read_mp4_freeform(boxes: &mut Boxes, item: &Mp4Box, track: &mut Track) {
         let Some(payload) = boxes.payload(&part, skip, 4096) else {
             continue;
         };
-        let text = String::from_utf8_lossy(&payload);
+        let text = utf8_text(&payload);
         match &part.kind {
-            b"mean" => mean = text.into_owned(),
-            b"name" => name = text.into_owned(),
+            b"mean" => mean = text,
+            b"name" => name = text,
             _ => {
                 values.push_str(&text);
                 values.push(' ');

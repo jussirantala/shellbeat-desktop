@@ -1,6 +1,7 @@
 //! Finds the music files below the local folders and reads the new and changed ones.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,11 +25,11 @@ pub fn scan(folders: &[String], cached: &HashMap<String, Track>, cancel: &Atomic
         if cancel.load(Ordering::Relaxed) {
             return result;
         }
-        if fs::read_dir(folder).is_err() {
+        if fs::read_dir(decode_path(folder)).is_err() {
             result.unavailable_folders += 1;
             continue;
         }
-        let mut pending = vec![PathBuf::from(folder)];
+        let mut pending = vec![decode_path(folder)];
         while let Some(directory) = pending.pop() {
             let Ok(entries) = fs::read_dir(directory) else {
                 continue;
@@ -37,19 +38,19 @@ pub fn scan(folders: &[String], cached: &HashMap<String, Track>, cancel: &Atomic
                 if cancel.load(Ordering::Relaxed) {
                     return result;
                 }
-                let name = entry.file_name();
+                let name = encode_name(&entry.file_name());
                 // Does not follow symbolic links, which are neither files nor directories here.
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
-                if name.to_string_lossy().starts_with('.') || is_hidden(&metadata) {
+                if name.starts_with('.') || is_hidden(&metadata) {
                     continue;
                 }
                 if metadata.is_dir() {
                     pending.push(entry.path());
                     continue;
                 }
-                if !metadata.is_file() || !name.to_str().is_some_and(is_music_file_name) {
+                if !metadata.is_file() || !is_music_file_name(&name) {
                     continue;
                 }
                 let Some(path) = canonical_path(&entry.path()) else {
@@ -73,14 +74,69 @@ pub fn scan(folders: &[String], cached: &HashMap<String, Track>, cancel: &Atomic
     result
 }
 
-/// The form in which track paths are stored. Folders must be stored in the same form to match their tracks.
-/// `None` when the path does not exist or is not valid Unicode.
+/// The form in which track paths are stored. Folders must be stored in the same form to match their tracks, and every
+/// local path goes through [`decode_path`] before a file is opened. `None` when the path does not exist.
 pub fn canonical_path(path: &Path) -> Option<String> {
-    let path = fs::canonicalize(path).ok()?.into_os_string();
-    let path = path.into_string().ok()?;
+    let path = encode_name(fs::canonicalize(path).ok()?.as_os_str());
     #[cfg(windows)]
     let path = without_verbatim_prefix(path);
     Some(path)
+}
+
+/// Stands before the hexadecimal digits of something that is not Unicode: a byte, or a UTF-16 unit on Windows. A name
+/// that really contains this noncharacter has it escaped as well, so that every name survives the round trip.
+const ESCAPE: char = '\u{ffff}';
+
+#[cfg(not(windows))]
+fn encode_name(name: &OsStr) -> String {
+    let mut text = String::new();
+    for chunk in std::os::unix::ffi::OsStrExt::as_bytes(name).utf8_chunks() {
+        text += &chunk
+            .valid()
+            .replace(ESCAPE, "\u{ffff}EF\u{ffff}BF\u{ffff}BF");
+        for byte in chunk.invalid() {
+            text += &format!("{ESCAPE}{byte:02X}");
+        }
+    }
+    text
+}
+
+#[cfg(windows)]
+fn encode_name(name: &OsStr) -> String {
+    let units = std::os::windows::ffi::OsStrExt::encode_wide(name);
+    let mut text = String::new();
+    for unit in char::decode_utf16(units) {
+        match unit.map_err(|e| e.unpaired_surrogate()) {
+            Ok(ESCAPE) => text += "\u{ffff}FFFF",
+            Ok(c) => text.push(c),
+            Err(unit) => text += &format!("{ESCAPE}{unit:04X}"),
+        }
+    }
+    text
+}
+
+/// The file that a stored local path stands for.
+pub fn decode_path(text: &str) -> PathBuf {
+    #[cfg(not(windows))]
+    const DIGITS: usize = 2;
+    #[cfg(windows)]
+    const DIGITS: usize = 4;
+    let mut parts = text.split(ESCAPE);
+    let mut path = OsString::from(parts.next().unwrap_or_default());
+    for part in parts {
+        let escaped = part.split_at_checked(DIGITS);
+        match escaped.and_then(|(code, rest)| Some((u16::from_str_radix(code, 16).ok()?, rest))) {
+            Some((code, rest)) => {
+                #[cfg(not(windows))]
+                path.push::<&OsStr>(std::os::unix::ffi::OsStrExt::from_bytes(&[code as u8]));
+                #[cfg(windows)]
+                path.push::<OsString>(std::os::windows::ffi::OsStringExt::from_wide(&[code]));
+                path.push(rest);
+            }
+            None => path.push(part),
+        }
+    }
+    path.into()
 }
 
 /// Windows canonical paths start with `\\?\`, which is not how folders are written or shown.
@@ -182,6 +238,60 @@ mod tests {
 
         let cancelled = scan(&folders, &nothing, &AtomicBool::new(true));
         assert!(cancelled.tracks.is_empty());
+    }
+
+    /// "Bj\xf6rk.mp3" in Latin-1, or half a surrogate pair on Windows: no valid Unicode.
+    fn odd_name() -> OsString {
+        #[cfg(not(windows))]
+        let name = std::os::unix::ffi::OsStringExt::from_vec(b"Bj\xf6rk.mp3".to_vec());
+        #[cfg(windows)]
+        let name = {
+            let mut units: Vec<u16> = "Bj.mp3".encode_utf16().collect();
+            units.insert(2, 0xd800);
+            std::os::windows::ffi::OsStringExt::from_wide(&units)
+        };
+        name
+    }
+
+    #[test]
+    fn every_name_survives_the_round_trip() {
+        let escape = OsString::from("a\u{ffff}F6\u{ffff}");
+        let mut encoded = HashSet::new();
+        for name in ["", "/m/ä b.mp3", "\u{ffff}", "x\u{fffd}"]
+            .map(OsString::from)
+            .into_iter()
+            .chain([odd_name(), escape])
+        {
+            let text = encode_name(&name);
+            assert_eq!(decode_path(&text), Path::new(&name));
+            assert_eq!(encode_name(decode_path(&text).as_os_str()), text);
+            assert!(encoded.insert(text));
+        }
+        assert_eq!(encode_name(OsStr::new("/m/ä.mp3")), "/m/ä.mp3");
+        // Text that no name encodes to still opens nothing worse than itself.
+        assert_eq!(decode_path("a\u{ffff}zz"), Path::new("azz"));
+    }
+
+    #[test]
+    fn names_that_are_not_unicode_are_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let file = folder.join(odd_name());
+        let shown = Path::new(&odd_name()).with_extension("");
+        if fs::write(&file, [0x42; 200]).is_err() {
+            // APFS refuses such names, other file systems on a Mac do not.
+            eprintln!("skipped: the file system wants Unicode names");
+            let title = read_local_track(&encode_name(file.as_os_str())).title;
+            assert_eq!(title, shown.to_string_lossy());
+            return;
+        }
+        let folders = [canonical_path(&folder).unwrap()];
+        let running = AtomicBool::new(false);
+        let found = scan(&folders, &HashMap::new(), &running).tracks;
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.starts_with(&folders[0]) && found[0].has_audio_properties);
+        assert_eq!(found[0].title, shown.to_string_lossy());
+        assert_eq!(fs::read(decode_path(&found[0].path)).unwrap(), [0x42; 200]);
     }
 
     #[test]
