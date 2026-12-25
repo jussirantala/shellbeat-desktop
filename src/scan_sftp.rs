@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::grouping::music_brainz_ids;
 use crate::model::{ScanMode, SftpSource, Track};
 use crate::source_connect::{ConnectContext, has_alternative, open_source};
-use crate::ssh::{RemoteReader, SshClient};
+use crate::ssh::{RemoteReader, SshClient, Status, shown_path};
 use crate::tags;
 use crate::transcode::option_safe_path;
 
@@ -273,7 +273,7 @@ fn read_tags(
                         let (mut track, mut bytes) = (None, 0);
                         if let Ok(file) = client.open_file(path) {
                             let mut reader = RemoteReader::new(file);
-                            let read = tags::read_track(&mut reader, path);
+                            let read = tags::read_track(&mut reader, &shown_path(path));
                             bytes = reader.bytes_transferred();
                             track = (!reader.failed()).then_some(read);
                         }
@@ -314,6 +314,9 @@ fn list_music(
         let entries = match client.list_dir(&folder) {
             Ok(entries) => entries,
             Err(error) if depth == 0 => return Err(ScanError::CannotListRoot(error.message)),
+            Err(error) if error.status == Status::ConnectFailed => {
+                return Err(ScanError::ConnectionLost);
+            }
             Err(_) => {
                 complete = false;
                 continue;
@@ -378,13 +381,14 @@ fn ffprobe_scan_command() -> String {
     )
 }
 
-/// Stdin of the scan command, and the original path of every path in it. Paths with NUL or newline are left out.
+/// Stdin of the scan command, and the original path of every path in it. Paths with NUL or newline are left out, and
+/// those with escaped bytes, which ffprobe would not print back unchanged.
 fn encode_probe_paths<'a>(
     paths: impl Iterator<Item = &'a String>,
 ) -> (Vec<u8>, HashMap<String, String>) {
     let mut stdin = Vec::new();
     let mut sent = HashMap::new();
-    for path in paths.filter(|p| !p.is_empty() && !p.contains(['\0', '\n'])) {
+    for path in paths.filter(|p| !p.is_empty() && !p.contains(['\0', '\n', '\u{ffff}'])) {
         let safe = option_safe_path(path);
         stdin.extend_from_slice(safe.as_bytes());
         stdin.push(0);
@@ -850,6 +854,33 @@ mod tests {
         setup.source.root = "/locked".into();
         let error = setup.scan(&|_| {}).unwrap_err();
         assert!(matches!(error, ScanError::CannotListRoot(_)), "{error}");
+    }
+
+    #[test]
+    fn a_server_that_dies_while_listing_fails_the_scan() {
+        let mut setup = Setup::new(probe);
+        setup.source.root = "/".into();
+        setup.server.add("/a.mp3", "a");
+        setup.server.add("/dying/b.mp3", "b");
+        // Nothing new to read, so only the listing can tell.
+        setup.cache("/a.mp3", 1);
+        assert_eq!(setup.scan(&|_| {}), Err(ScanError::ConnectionLost));
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_are_scanned() {
+        let mut setup = Setup::new(probe);
+        let path = "/music/\u{ffff}C4/Bj\u{ffff}F6rk.mp3";
+        setup.server.add(path, "untagged");
+        let scan = setup.scan(&|_| {}).unwrap();
+        assert_eq!((scan.mode, scan.error.clone()), (ScanSource::Sftp, None));
+        assert_eq!(paths(&scan, "Bj\u{fffd}rk"), [path]);
+        setup.cached = scan
+            .tracks
+            .into_iter()
+            .map(|t| (t.path.clone(), t))
+            .collect();
+        assert_eq!(setup.scan(&|_| {}).unwrap().mode, ScanSource::Cached);
     }
 
     #[test]

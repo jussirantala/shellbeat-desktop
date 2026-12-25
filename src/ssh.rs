@@ -19,7 +19,7 @@ use russh::client::{GexParams, KeyboardInteractiveAuthResponse as Challenge};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, MethodKind, Preferred, kex, mac};
 use russh_sftp::client::{RawSftpSession, error::Error as SftpError};
-use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, SftpString, StatusCode};
 use ssh_key as _;
 use tokio::net::TcpStream;
 use tokio::sync::{OnceCell, watch};
@@ -82,6 +82,7 @@ pub struct SshTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Ok,
+    /// Also when an open connection was lost.
     ConnectFailed,
     HostKeyUnknown,
     HostKeyMismatch,
@@ -113,6 +114,21 @@ impl SshError {
     fn protocol(what: &str, cause: impl std::fmt::Display) -> Self {
         Self::new(Status::ProtocolError, format!("{what}: {cause}"))
     }
+
+    fn sftp(what: &str, cause: SftpError) -> Self {
+        let status = match &cause {
+            SftpError::Status(answer) => answer.status_code,
+            _ => StatusCode::ConnectionLost,
+        };
+        let mut error = Self::protocol(what, cause);
+        if matches!(
+            status,
+            StatusCode::NoConnection | StatusCode::ConnectionLost
+        ) {
+            error.status = Status::ConnectFailed;
+        }
+        error
+    }
 }
 
 impl std::fmt::Display for SshError {
@@ -125,6 +141,7 @@ impl std::error::Error for SshError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SftpEntry {
+    /// Bytes that are not UTF-8 are escaped, see [`shown_path`].
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
@@ -200,7 +217,7 @@ impl Connection {
     async fn answer<T>(&self, what: &str, answer: impl Future<Output = T>) -> Result<T, SshError> {
         timeout(self.limits.session, answer).await.map_err(|_| {
             self.aborted.send_replace(true);
-            SshError::protocol(what, "timeout")
+            SshError::new(Status::ConnectFailed, format!("{what}: timeout"))
         })
     }
 
@@ -643,7 +660,7 @@ impl SshClient {
             let handle = connection
                 .answer("Cannot open folder", sftp.opendir(sftp_path(path)))
                 .await?
-                .map_err(|e| SshError::protocol("Cannot open folder", e))?
+                .map_err(|e| SshError::sftp("Cannot open folder", e))?
                 .handle;
             let mut entries = Vec::new();
             let result = loop {
@@ -654,10 +671,10 @@ impl SshClient {
                     Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
                         break Ok(entries);
                     }
-                    Err(e) => break Err(SshError::protocol("Cannot read folder", e)),
+                    Err(e) => break Err(SshError::sftp("Cannot read folder", e)),
                 };
                 entries.extend(names.into_iter().filter_map(|file| {
-                    let name = file.filename;
+                    let name = encode_name(file.filename.as_bytes());
                     let wanted = file.attrs.is_dir() || file.attrs.is_regular();
                     (wanted && name != "." && name != "..").then(|| entry(name, &file.attrs))
                 }));
@@ -678,7 +695,7 @@ impl SshClient {
                 .connection
                 .answer("Cannot stat", sftp.stat(sftp_path(path)))
                 .await?
-                .map_err(|e| SshError::protocol("Cannot stat", e))?
+                .map_err(|e| SshError::sftp("Cannot stat", e))?
                 .attrs;
             Ok(entry(path.to_owned(), &attrs))
         })
@@ -689,17 +706,17 @@ impl SshClient {
             let connection = &self.connection;
             let sftp = connection.sftp().await?;
             let size = connection
-                .answer("Cannot stat file", sftp.stat(path))
+                .answer("Cannot stat file", sftp.stat(sftp_path(path)))
                 .await?
-                .map_err(|e| SshError::protocol("Cannot stat file", e))?
+                .map_err(|e| SshError::sftp("Cannot stat file", e))?
                 .attrs
                 .size
                 .ok_or_else(|| SshError::protocol("Cannot stat file", "no size"))?;
-            let open = sftp.open(path, OpenFlags::READ, FileAttributes::default());
+            let open = sftp.open(sftp_path(path), OpenFlags::READ, FileAttributes::default());
             let handle = connection
                 .answer("Cannot open file", open)
                 .await?
-                .map_err(|e| SshError::protocol("Cannot open file", e))?
+                .map_err(|e| SshError::sftp("Cannot open file", e))?
                 .handle;
             Ok(RemoteFile {
                 size,
@@ -712,7 +729,8 @@ impl SshClient {
     }
 
     /// Runs a command: `stdin` is sent and closed, stdout chunks go to `on_output`, stderr is discarded.
-    /// Returns the exit status, -1 when the server sent none.
+    /// Returns the exit status, -1 when the server sent none. Escaped file names in the command are sent as they are on
+    /// the server.
     pub fn exec(
         &self,
         command: &str,
@@ -724,7 +742,7 @@ impl SshClient {
             let connection = &self.connection;
             let start = async {
                 let channel = connection.handle.channel_open_session().await?;
-                channel.exec(true, command).await?;
+                channel.exec(true, path_bytes(command)).await?;
                 Ok::<_, russh::Error>(channel)
             };
             let channel = tokio::select! {
@@ -800,8 +818,52 @@ impl SshClient {
     }
 }
 
-fn sftp_path(path: &str) -> &str {
-    if path.is_empty() { "." } else { path }
+fn sftp_path(path: &str) -> SftpString {
+    path_bytes(if path.is_empty() { "." } else { path }).into()
+}
+
+/// Stands before the two hexadecimal digits of a byte that is not UTF-8, like in the paths of local files. A name that
+/// really contains this noncharacter has it escaped as well.
+const ESCAPE: char = '\u{ffff}';
+
+fn encode_name(name: &[u8]) -> String {
+    let mut text = String::new();
+    for chunk in name.utf8_chunks() {
+        text += &chunk
+            .valid()
+            .replace(ESCAPE, "\u{ffff}EF\u{ffff}BF\u{ffff}BF");
+        for byte in chunk.invalid() {
+            text += &format!("{ESCAPE}{byte:02X}");
+        }
+    }
+    text
+}
+
+/// The bytes that a path stands for on the server. Only bytes above ASCII are ever escaped: anything else stays as it
+/// is, so that no quote can appear in a command that was quoted before.
+fn path_bytes(text: &str) -> Vec<u8> {
+    let mut parts = text.split(ESCAPE);
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let escaped = part.split_at_checked(2).and_then(|(code, rest)| {
+            let byte = u8::from_str_radix(code, 16).ok()?;
+            (byte >= 0x80).then_some((byte, rest))
+        });
+        match escaped {
+            Some((byte, rest)) => {
+                bytes.push(byte);
+                bytes.extend(rest.bytes());
+            }
+            None => bytes.extend(format!("{ESCAPE}{part}").bytes()),
+        }
+    }
+    bytes
+}
+
+/// A remote path as text for people. Bytes that are not UTF-8 are escaped in the paths themselves and become
+/// replacement characters here.
+pub fn shown_path(path: &str) -> String {
+    String::from_utf8_lossy(&path_bytes(path)).into_owned()
 }
 
 fn entry(name: String, attrs: &FileAttributes) -> SftpEntry {
@@ -987,7 +1049,7 @@ pub(crate) mod test_server {
     use russh::server::{self, Auth as Reply, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
     use russh::{Channel, ChannelId};
     use russh_sftp::protocol::{Attrs, Data, File, Handle as SftpReply, Name};
-    use russh_sftp::protocol::{Status as SftpStatus, Version};
+    use russh_sftp::protocol::{SftpString, Status as SftpStatus, Version};
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::AtomicUsize;
 
@@ -1004,7 +1066,7 @@ pub(crate) mod test_server {
     pub type Prompt = (std::borrow::Cow<'static, str>, bool);
 
     pub struct Shared {
-        /// Path to mode and content. The folder "/locked" cannot be listed.
+        /// Path to mode and content. The folder "/locked" cannot be listed, "/dying" ends the connection.
         pub files: Mutex<BTreeMap<String, (u32, Vec<u8>)>>,
         pub client_key: Mutex<Option<PublicKey>>,
         /// Every credential that arrived.
@@ -1217,6 +1279,7 @@ pub(crate) mod test_server {
             let files = Files {
                 shared: self.shared.clone(),
                 listings: HashMap::new(),
+                session: session.handle(),
             };
             russh_sftp::server::run(channel.into_stream(), files).await;
             Ok(())
@@ -1231,7 +1294,7 @@ pub(crate) mod test_server {
         ) -> Result<(), Self::Error> {
             session.channel_success(id)?;
             let mut channel = self.channels.remove(&id).unwrap();
-            let command = String::from_utf8(command.to_vec()).unwrap();
+            let command = encode_name(command);
             let (shared, handle) = (self.shared.clone(), session.handle());
             tokio::spawn(async move {
                 let mut stdin = Vec::new();
@@ -1266,6 +1329,7 @@ pub(crate) mod test_server {
     struct Files {
         shared: Arc<Shared>,
         listings: HashMap<SftpHandle, Vec<File>>,
+        session: server::Handle,
     }
 
     impl Files {
@@ -1301,19 +1365,20 @@ pub(crate) mod test_server {
             Ok(Version::new())
         }
 
-        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
             self.shared.answer().await;
-            let attrs = self.attributes(&path)?;
+            let attrs = self.attributes(&encode_name(&path))?;
             Ok(Attrs { id, attrs })
         }
 
         async fn open(
             &mut self,
             id: u32,
-            path: String,
+            path: SftpString,
             _: OpenFlags,
             _: FileAttributes,
         ) -> Result<SftpReply, StatusCode> {
+            let path = encode_name(&path);
             self.attributes(&path)?;
             let handle = path.into();
             Ok(SftpReply { id, handle })
@@ -1345,8 +1410,17 @@ pub(crate) mod test_server {
             Ok(Data { id, data })
         }
 
-        async fn opendir(&mut self, id: u32, path: String) -> Result<SftpReply, StatusCode> {
+        async fn opendir(&mut self, id: u32, path: SftpString) -> Result<SftpReply, StatusCode> {
             self.shared.answer().await;
+            let path = encode_name(&path);
+            if path == "/dying" {
+                let reason = russh::Disconnect::ByApplication;
+                let _ = self
+                    .session
+                    .disconnect(reason, String::new(), String::new())
+                    .await;
+                std::future::pending::<()>().await;
+            }
             if path == "/locked" {
                 return Err(StatusCode::PermissionDenied);
             }
@@ -1366,7 +1440,7 @@ pub(crate) mod test_server {
             let mut listing = vec![File::dummy("."), File::dummy("..")];
             for name in names {
                 let attrs = self.attributes(&format!("{folder}{name}"))?;
-                listing.push(File::new(name, attrs));
+                listing.push(File::new(path_bytes(&name), attrs));
             }
             let handle = SftpHandle::from(path);
             self.listings.insert(handle.clone(), listing);
@@ -1903,6 +1977,40 @@ mod tests {
         let missing = client.stat("/nowhere").unwrap_err();
         assert_eq!(missing.status, Status::ProtocolError);
         assert!(client.list_dir("/nowhere").is_err() && client.open_file("/nowhere").is_err());
+    }
+
+    #[test]
+    fn names_that_are_not_utf8() {
+        for (bytes, text) in [
+            (&b"/m/Bj\xf6rk.mp3"[..], "/m/Bj\u{ffff}F6rk.mp3"),
+            (b"\xe4", "\u{ffff}E4"),
+            ("ä\u{fffd}".as_bytes(), "ä\u{fffd}"),
+            ("\u{ffff}27".as_bytes(), "\u{ffff}EF\u{ffff}BF\u{ffff}BF27"),
+        ] {
+            assert_eq!(encode_name(bytes), text);
+            assert_eq!(path_bytes(text), bytes);
+        }
+        // No quote or other ASCII comes out of text that was not made by `encode_name`.
+        for text in ["\u{ffff}27", "\u{ffff}", "\u{ffff}ä", "\u{ffff}zz"] {
+            assert_eq!(path_bytes(text), text.as_bytes());
+        }
+        assert_eq!(shown_path("/m/Bj\u{ffff}F6rk"), "/m/Bj\u{fffd}rk");
+
+        let server = TestServer::start(|command, _| Some((command.into(), 0)));
+        let (folder, song) = ("/m\u{ffff}FC", "/m\u{ffff}FC/\u{ffff}F6.mp3");
+        server.add(song, "abc");
+        let client = server.connect();
+        assert_eq!(client.list_dir("/").unwrap()[0].name, folder[1..]);
+        assert_eq!(client.list_dir(folder).unwrap()[0].name, "\u{ffff}F6.mp3");
+        assert_eq!(client.stat(song).unwrap().size, 3);
+        let mut content = [0; 3];
+        let file = client.open_file(song).unwrap();
+        assert_eq!(file.read_at(0, &mut content).unwrap(), 3);
+        assert_eq!(&content, b"abc");
+        let mut ran = Vec::new();
+        let mut collect = |chunk: &[u8]| ran.extend_from_slice(chunk);
+        client.exec(song, b"", &mut collect, &GO).unwrap();
+        assert_eq!(ran, song.as_bytes());
     }
 
     fn pattern(length: usize) -> Vec<u8> {

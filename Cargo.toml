@@ -40,7 +40,7 @@ rfd = "0.18"
 rubato = "5"
 rusqlite = { version = "0.44", features = ["bundled"] }
 russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "hash-sha1"] }
-russh-sftp = "4"
+russh-sftp = { version = "4", features = ["raw-string"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
