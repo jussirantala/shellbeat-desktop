@@ -830,9 +830,6 @@ fn covers_share_one_session_and_the_latest_request_is_first() {
     source.scan_mode = ScanMode::SftpOnly;
     let mut rig = rig(vec![source], &[(&id, &tracks)]);
     rig.library.set_online_covers(false);
-    rig.secrets
-        .set(&id, SecretKind::Password, "wrong") // check:allow-secret (test value)
-        .unwrap();
     rig.library
         .trust_host("127.0.0.1", ssh.port, &ssh.fingerprint);
     let load = |rig: &mut Rig| {
@@ -844,7 +841,16 @@ fn covers_share_one_session_and_the_latest_request_is_first() {
         let covers = rig.library.take_covers();
         covers.iter().filter(|(_, image)| image.is_some()).count()
     };
+    // Without a password none is tried.
+    rig.secrets.remove(&id, SecretKind::Password).unwrap();
+    assert_eq!(load(&mut rig), 0);
+    assert_eq!(ssh.logins().len(), 0);
+    rig.library.covers.files.forget(&id);
+    rig.library.covers.covers.retry_missing();
     // One failed login is enough for all of them.
+    rig.secrets
+        .set(&id, SecretKind::Password, "wrong") // check:allow-secret (test value)
+        .unwrap();
     assert_eq!(load(&mut rig), 0);
     assert_eq!(ssh.logins().len(), 1);
     rig.secrets.set(&id, SecretKind::Password, PASS).unwrap();

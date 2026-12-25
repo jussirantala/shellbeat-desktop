@@ -544,6 +544,10 @@ const FINNISH: &[(&str, &str)] = &[
     ),
     ("The file cannot be read", "Tiedostoa ei voi lukea"),
     (
+        "No password is saved for this server",
+        "Tälle palvelimelle ei ole tallennettu salasanaa",
+    ),
+    (
         "This key needs an SSH agent, but none is running",
         "Tämä avain tarvitsee SSH-agentin, mutta sellainen ei ole käynnissä",
     ),

@@ -80,6 +80,7 @@ pub fn apply(ctx: &Context) {
         spacing.window_margin = Margin::same(MARGIN as i8);
         spacing.scroll = style::ScrollStyle::floating();
         spacing.scroll.foreground_color = true;
+        spacing.scroll.active_handle_opacity = 0.3;
     });
 }
 

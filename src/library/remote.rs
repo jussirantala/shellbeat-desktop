@@ -116,7 +116,13 @@ impl Access {
                 passphrase: secret(SecretKind::Passphrase)?,
             }
         } else {
-            Auth::Password(secret(SecretKind::Password)?)
+            let password = secret(SecretKind::Password)?;
+            // It would only count as a failed login, and servers ban for those.
+            if password.is_empty() {
+                let text = tr("No password is saved for this server");
+                return Err(SshError::new(Status::AuthFailed, text));
+            }
+            Auth::Password(password)
         })
     }
 
