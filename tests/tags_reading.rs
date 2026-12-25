@@ -186,6 +186,46 @@ fn vorbis_ogg(comments: &[u8]) -> Vec<u8> {
     ])
 }
 
+/// The first stream of an Ogg FLAC file: the comments, then more metadata blocks.
+fn ogg_flac(comments: &[u8], picture: Option<&[u8]>) -> Vec<u8> {
+    let info = flac_block(0, &stream_info(44_100, 0));
+    let head = cat(&[b"\x7fFLAC\x01\0\0\x02fLaC", &info]);
+    let last = if picture.is_some() { 0 } else { 0x80 };
+    let mut file = cat(&[
+        &ogg_page(&head, 2, 0, 0),
+        &ogg_page(&flac_block(4 | last, comments), 0, 1, 0),
+    ]);
+    if let Some(picture) = picture {
+        file.extend(ogg_page(&flac_block(0x86, picture), 0, 2, 0));
+    }
+    file.extend(ogg_page(&[0xff; 20], 4, 3, 44_100 * 33));
+    file
+}
+
+/// A WAV (`RIFF`) or AIFF (`FORM`) file.
+fn iff(form: &[u8; 4], chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let (container, size): (_, fn(usize) -> [u8; 4]) = match form {
+        b"WAVE" => (b"RIFF", le32),
+        _ => (b"FORM", be32),
+    };
+    let mut body = form.to_vec();
+    for (id, content) in chunks {
+        body.extend(cat(&[*id, &size(content.len()), content]));
+        body.resize(body.len().next_multiple_of(2), 0);
+    }
+    cat(&[container, &size(body.len()), &body])
+}
+
+/// The common chunk of 44.1 kHz stereo.
+fn aiff_common(frames: usize, compression: &[u8]) -> Vec<u8> {
+    let rate = [0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0];
+    cat(&[&[0, 2], &be32(frames), &[0, 16], &rate, compression])
+}
+
+fn wav_format() -> Vec<u8> {
+    cat(&[&[1, 0, 2, 0], &le32(44_100), &le32(176_400), &[4, 0, 16, 0]])
+}
+
 fn read(name: &str, bytes: &[u8]) -> Track {
     read_track(&mut Cursor::new(bytes), name)
 }
@@ -193,6 +233,11 @@ fn read(name: &str, bytes: &[u8]) -> Track {
 #[test]
 fn file_names_years_and_cache_rows() {
     assert!(is_music_file_name("a/b.FLAC") && is_music_file_name("x.y.opus"));
+    assert!(
+        ["a.aif", "a.AIFF", "a.aifc"]
+            .into_iter()
+            .all(is_music_file_name)
+    );
     assert!(!is_music_file_name("cover.jpg") && !is_music_file_name("a.mp3/notes"));
     assert_eq!(
         [" 2024-12-17", "1998", "199", "not a date", "20é4"].map(parse_tag_year),
@@ -327,6 +372,10 @@ fn ogg_tags_and_properties() {
     );
     assert_eq!((track.album.as_str(), track.number), ("Album", 2));
     assert_eq!((track.sample_rate, track.duration_secs), (48_000, 90));
+    let track = read("f.ogg", &ogg_flac(&comments, None));
+    assert_eq!((track.title.as_str(), track.number), ("Song", 2));
+    assert_eq!((track.sample_rate, track.duration_secs), (44_100, 33));
+    assert!(track.lossless);
     let track = read("v.ogg", &vorbis_ogg(&comments));
     assert_eq!((track.title.as_str(), track.number), ("Song", 2));
     assert_eq!((track.sample_rate, track.duration_secs), (44_100, 61));
@@ -408,6 +457,89 @@ fn wav_and_mpeg_properties() {
     audio[36..48].copy_from_slice(b"Xing\0\0\0\x01\0\0\x07\x7b"); // 1915 frames of 1152 samples
     let track = read("vbr.mp3", &audio);
     assert_eq!((track.duration_secs, track.bitrate), (50, 25_600));
+}
+
+#[test]
+fn wav_and_aiff_tags() {
+    let image = b"\x89PNG image".as_slice();
+    let tag = id3(
+        3,
+        &[
+            frame_v3("TIT2", 0, b"Id3 Title"),
+            frame_v3("TPE1", 0, b"Id3 Artist"),
+            frame_v3("USLT", 0, b"engabout\0Words"),
+            frame_v3("APIC", 0, &cat(&[b"image/png\0\x03\0", image])),
+        ],
+    );
+    let info = |fields: &[(&[u8; 4], &[u8])]| {
+        let list = iff(b"WAVE", fields);
+        cat(&[b"INFO", &list[12..]])
+    };
+    let info = info(&[
+        (b"INAM", b"Info Title\0"),
+        (b"IART", b"Caf\xe9\0\0"),
+        (b"IPRD", b"Disc\0"),
+        (b"ICRD", b"2001-02-03\0"),
+        (b"IPRT", b"3/9\0"),
+    ]);
+    let (format, sound) = (wav_format(), [0; 176_400]);
+    let common = aiff_common(44_100, b"");
+    let text: [(&[u8; 4], &[u8]); 4] = [
+        (b"NAME", b"Name"),
+        (b"AUTH", b"Author"),
+        (b"(c) ", b"1988 Label"),
+        (b"ANNO", b"Made for a test"),
+    ];
+
+    let wav = [(b"fmt ", &format[..]), (b"data", &sound), (b"LIST", &info)];
+    let aiff = [&[(b"COMM", &common[..]), (b"SSND", &sound)], &text[..]].concat();
+    for (name, form, chunks, id, plain, tagged) in [
+        (
+            "a.wav",
+            b"WAVE",
+            wav.to_vec(),
+            b"id3 ",
+            ("Info Title", "Café", "Disc", 2001, 3),
+            ("Id3 Title", "Id3 Artist", "Disc", 2001, 3),
+        ),
+        (
+            "a.aif",
+            b"AIFF",
+            aiff,
+            b"ID3 ",
+            ("Name", "Author", "", 1988, 0),
+            ("Id3 Title", "Id3 Artist", "", 1988, 0),
+        ),
+    ] {
+        let file = iff(form, &chunks);
+        let with_tag = iff(form, &[&chunks[..], &[(id, &tag)]].concat());
+        for (file, expected) in [(&file, plain), (&with_tag, tagged)] {
+            let track = read(name, file);
+            let found = (&*track.title, &*track.artist, &*track.album);
+            assert_eq!(found, (expected.0, expected.1, expected.2), "{name}");
+            assert_eq!((track.year, track.number), (expected.3, expected.4));
+            assert_eq!((track.sample_rate, track.duration_secs), (44_100, 1));
+            assert!(track.lossless);
+        }
+        assert_eq!((picture(name, &file), lyrics(name, &file)), (None, None));
+        assert_eq!(picture(name, &with_tag).as_deref(), Some(image));
+        assert_eq!(lyrics(name, &with_tag).as_deref(), Some("Words"));
+    }
+
+    for (compression, lossless) in [(b"sowt", true), (b"FL32", true), (b"ulaw", false)] {
+        let common = aiff_common(44_100 * 7, &cat(&[compression, &[0, 0]]));
+        let track = read("a.aifc", &iff(b"AIFC", &[(b"COMM", &common)]));
+        assert_eq!((track.duration_secs, track.lossless), (7, lossless));
+    }
+    // A sample rate of zero or infinity gives no duration.
+    for exponent in [0, 0xff] {
+        let mut common = aiff_common(44_100, b"");
+        common[8..10].fill(exponent);
+        assert_eq!(
+            read("a.aiff", &iff(b"AIFF", &[(b"COMM", &common)])).duration_secs,
+            0
+        );
+    }
 }
 
 #[test]
@@ -642,6 +774,62 @@ fn embedded_pictures_in_every_container() {
 }
 
 #[test]
+fn ogg_pictures() {
+    let image = b"\x89PNG image".as_slice();
+    let base64 = |bytes: &[u8]| data_encoding::BASE64.encode(bytes);
+    let link = cat(&[&be32(3), &be32(3), b"-->", &[0; 20], &be32(4), b"http"]);
+    let link = format!("METADATA_BLOCK_PICTURE={}", base64(&link));
+    let block = base64(&flac_picture(image));
+    let block = format!("metadata_block_picture={block}");
+    let old = format!("COVERART={}", base64(image));
+    let other = format!("COVERART={}", base64(b"other"));
+    for comments in [
+        vec!["TITLE=T", &block],
+        vec![&old],
+        vec!["COVERART=no Base64", &link, &old],
+        vec![&other, &link, &block], // the newer kind first
+        vec![old.trim_end_matches('=')],
+    ] {
+        let comments = vorbis(&comments);
+        for (name, file) in [
+            ("a.opus", opus(&comments)),
+            ("a.ogg", vorbis_ogg(&comments)),
+            ("a.ogg", ogg_flac(&comments, None)),
+        ] {
+            assert_eq!(picture(name, &file).as_deref(), Some(image), "{name}");
+        }
+    }
+    let block = flac_picture(image);
+    let file = ogg_flac(&vorbis(&["TITLE=T"]), Some(&block));
+    assert_eq!(picture("a.ogg", &file).as_deref(), Some(image));
+    assert_eq!(picture("a.opus", &opus(&vorbis(&["TITLE=T", &link]))), None);
+
+    // Too large for one page, so the comments go on in the next ones, up to the size limit.
+    let paged = |image: &[u8]| {
+        let old = format!("COVERART={}", base64(image));
+        let packet = cat(&[b"OpusTags", &vorbis(&[&old])]);
+        let mut file = opus(b"")[..47].to_vec();
+        let mut parts = packet.chunks(255 * 255).peekable();
+        while let Some(part) = parts.next() {
+            let mut page = ogg_page(part, 0, 1, 0);
+            if parts.peek().is_some() {
+                // A full page has no closing lacing value.
+                page[26] = 255;
+                page.remove(27 + 255);
+            }
+            file.extend(page);
+        }
+        file
+    };
+    let large = vec![7; 3_000_000];
+    assert_eq!(picture("a.opus", &paged(&large)), Some(large));
+    assert_eq!(
+        picture("a.opus", &paged(&vec![7; 8 * 1024 * 1024 + 1])),
+        None
+    );
+}
+
+#[test]
 fn malformed_media_never_panics() {
     let media = cat(&[
         &mp4_box(b"styp", b"msdh"),
@@ -687,7 +875,8 @@ fn malformed_media_never_panics() {
     }
 
     let comments = vorbis(&["TITLE=Title", "LYRICS=Text"]);
-    let format = [1, 0, 2, 0, 68, 172, 0, 0, 16, 177, 2, 0, 4, 0, 16, 0];
+    let tag = id3(3, &[frame_v3("TIT2", 0, b"Title")]);
+    let cover = format!("COVERART={}", data_encoding::BASE64.encode(b"image"));
     let seeds = [
         ("test.m4a", moov),
         (
@@ -718,16 +907,33 @@ fn malformed_media_never_panics() {
         ),
         ("test.ogg", vorbis_ogg(&comments)),
         ("test.opus", opus(&comments)),
+        ("cover.opus", opus(&vorbis(&[&cover]))),
+        (
+            "flac.ogg",
+            ogg_flac(&comments, Some(&flac_picture(b"image"))),
+        ),
         (
             "test.wav",
-            cat(&[
-                b"RIFF\0\0\0\0WAVEfmt ",
-                &le32(16),
-                &format,
-                b"data",
-                &le32(8),
-                &[0; 8],
-            ]),
+            iff(
+                b"WAVE",
+                &[
+                    (b"fmt ", &wav_format()),
+                    (b"data", &[0; 8]),
+                    (b"LIST", b"INFOINAM\x03\0\0\0abc\0"),
+                    (b"id3 ", &tag),
+                ],
+            ),
+        ),
+        (
+            "test.aifc",
+            iff(
+                b"AIFC",
+                &[
+                    (b"COMM", &aiff_common(8, b"sowt\0\0")),
+                    (b"NAME", b"abc"),
+                    (b"ID3 ", &tag),
+                ],
+            ),
         ),
     ];
     for (name, seed) in &seeds {
@@ -800,6 +1006,20 @@ fn only_the_head_and_tail_of_a_file_are_read() {
 
     let (track, bytes) = count("a.mp3", &audio);
     assert!(track.title == "a" && bytes < 8 * 1024);
+    // The tag of a WAV or AIFF file comes after the sound, its picture is not read.
+    for (name, form) in [("a.wav", b"WAVE"), ("a.aiff", b"AIFF")] {
+        let (common, format) = (aiff_common(44_100, b""), wav_format());
+        let chunks: [(_, &[u8]); 5] = [
+            (b"fmt ", &format),
+            (b"COMM", &common),
+            (b"data", &audio),
+            (b"SSND", b""),
+            (b"ID3 ", &tag),
+        ];
+        let (track, bytes) = count(name, &iff(form, &chunks));
+        assert!(track.title == "Title" && track.duration_secs > 0);
+        assert!(bytes < 1024, "{bytes} bytes read");
+    }
     // An Ogg file without a last page is searched only a little.
     let comments = vorbis(&["TITLE=Title"]);
     let (_, bytes) = count("a.opus", &cat(&[&opus(&comments), &audio]));
@@ -1021,7 +1241,7 @@ fn ffmpeg_files() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let make = |name: &str, codec: &str| -> Option<Track> {
+    let make = |name: &str, codec: &str, extra: &[&str]| -> Option<Track> {
         let path = dir.path().join(name);
         let made = Command::new(ffmpeg)
             .args(["-v", "error", "-f", "lavfi", "-i"])
@@ -1035,6 +1255,7 @@ fn ffmpeg_files() {
                 "track=3/9",
             ])
             .args(["-metadata", "date=2001", "-c:a", codec])
+            .args(extra)
             .arg(&path)
             .status()
             .is_ok_and(|status| status.success());
@@ -1043,16 +1264,21 @@ fn ffmpeg_files() {
         }
         made.then(|| read_local_track(Path::new(&path).to_str().unwrap()))
     };
-    for (name, codec, lossless) in [
-        ("a.mp3", "libmp3lame", false),
-        ("a.flac", "flac", true),
-        ("a.m4a", "aac", false),
-        ("b.m4a", "alac", true),
-        ("a.opus", "libopus", false),
-        ("a.ogg", "libvorbis", false),
-        ("a.wav", "pcm_s16le", true),
+    let id3 = &["-write_id3v2", "1"][..];
+    for (name, codec, extra, lossless) in [
+        ("a.mp3", "libmp3lame", &[][..], false),
+        ("a.flac", "flac", &[], true),
+        ("a.m4a", "aac", &[], false),
+        ("b.m4a", "alac", &[], true),
+        ("a.opus", "libopus", &[], false),
+        ("a.ogg", "libvorbis", &[], false),
+        ("b.ogg", "flac", &[], true),
+        ("a.wav", "pcm_s16le", &[], true),
+        ("a.aiff", "pcm_s24be", id3, true),
+        ("a.aifc", "pcm_s16le", id3, true),
+        ("b.aifc", "pcm_mulaw", id3, false),
     ] {
-        let Some(track) = make(name, codec) else {
+        let Some(track) = make(name, codec, extra) else {
             continue;
         };
         assert_eq!(
@@ -1061,14 +1287,11 @@ fn ffmpeg_files() {
             "{name}"
         );
         assert!(track.bitrate > 10_000, "{name}");
-        // The source app does not read WAV tags either.
-        if name != "a.wav" {
-            assert_eq!(
-                (track.title.as_str(), track.artist.as_str()),
-                ("Söng", "AC/DC"),
-                "{name}"
-            );
-            assert_eq!((track.number, track.year), (3, 2001), "{name}");
-        }
+        assert_eq!(
+            (track.title.as_str(), track.artist.as_str()),
+            ("Söng", "AC/DC"),
+            "{name}"
+        );
+        assert_eq!((track.number, track.year), (3, 2001), "{name}");
     }
 }
