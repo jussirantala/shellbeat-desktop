@@ -6,7 +6,7 @@ use crate::growing::{self, Failure, GrowingFile, State};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,9 +27,57 @@ pub trait RemoteFetch: Send {
     fn run(&mut self, on_chunk: &mut dyn FnMut(&[u8]), cancel: &AtomicBool) -> io::Result<()>;
 }
 
-/// Connects and opens the track; gives up when the flag is set.
+/// Connects and opens the track; gives up when the flag is set. Called again when the connection drops.
 pub type Opener =
-    Box<dyn FnOnce(&AtomicBool) -> Result<Box<dyn RemoteFetch>, Failure> + Send + 'static>;
+    Box<dyn FnMut(&AtomicBool) -> Result<Box<dyn RemoteFetch>, Failure> + Send + 'static>;
+
+/// Waits before each attempt to connect again; every chunk that arrives starts a new round.
+const RETRY_MS: &[u64] = if cfg!(test) {
+    &[0, 1, 5, 20]
+} else {
+    &[0, 500, 1000, 2000, 4000, 8000, 15_000]
+};
+
+/// The remote file and the way to open it again.
+struct Remote {
+    open: Opener,
+    fetch: Option<Box<dyn RemoteFetch>>,
+    size: u64,
+}
+
+impl Remote {
+    /// Reads at least one byte, over a new connection when the old one is gone.
+    fn read_at(
+        &mut self,
+        offset: u64,
+        buffer: &mut [u8],
+        stop: &AtomicBool,
+    ) -> Result<usize, Failure> {
+        let mut waits = RETRY_MS.iter();
+        loop {
+            if let Some(fetch) = &mut self.fetch {
+                match fetch.read_at(offset, buffer) {
+                    Ok(got) if got > 0 && got <= buffer.len() => return Ok(got),
+                    _ => self.fetch = None,
+                }
+            }
+            let wait = Duration::from_millis(*waits.next().ok_or(Failure::Transfer)?);
+            let until = Instant::now() + wait;
+            while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+                thread::sleep(wait.min(Duration::from_millis(50)));
+            }
+            if stop.load(Ordering::SeqCst) {
+                return Err(Failure::Transfer);
+            }
+            match (self.open)(stop) {
+                Ok(fetch) if fetch.size() == self.size => self.fetch = Some(fetch),
+                Ok(_) => return Err(Failure::Transfer), // another file by now: what is here does not fit it
+                Err(Failure::Connect | Failure::Transfer) => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+    }
+}
 
 pub struct StreamRequest {
     pub source_id: String,
@@ -39,7 +87,7 @@ pub struct StreamRequest {
     pub start_secs: f64,
     /// Estimated audio data rate, 0 if unknown.
     pub bytes_per_second: u64,
-    /// Only called when no running job can be shared.
+    /// Only called when no running job can be shared, and to reconnect.
     pub open: Opener,
 }
 
@@ -58,18 +106,35 @@ pub struct StreamJob {
     key: String,
     pub file: GrowingFile,
     bytes_per_second: AtomicU64,
-    /// The open remote file when it cannot be cached (too large, disk full): readers then read the server directly.
-    direct: Mutex<Option<Box<dyn RemoteFetch>>>,
+    /// The remote file when it cannot be cached (too large, disk full): readers then read the server directly.
+    direct: Mutex<Option<Remote>>,
 }
 
 impl StreamJob {
-    fn direct(&self) -> MutexGuard<'_, Option<Box<dyn RemoteFetch>>> {
+    fn direct(&self) -> MutexGuard<'_, Option<Remote>> {
         self.direct.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Never waits for a reader that is busy with the network.
+    fn has_direct(&self) -> bool {
+        match self.direct.try_lock() {
+            Ok(direct) => direct.is_some(),
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(_)) => false,
+        }
     }
 
     fn can_reuse(&self) -> bool {
         let state = self.file.snapshot().state;
-        can_reuse(state, self.file.failure()) && (state != State::Failed || self.direct().is_some())
+        can_reuse(state, self.file.failure()) && (state != State::Failed || self.has_direct())
+    }
+
+    /// The network ended the job, not the file: a new request may continue where this one stopped.
+    pub fn transfer_failed(&self) -> bool {
+        match self.file.failure() {
+            Some(Failure::Connect | Failure::Transfer) => true,
+            _ => self.reads_directly() && !self.has_direct(),
+        }
     }
 
     fn reads_directly(&self) -> bool {
@@ -98,16 +163,16 @@ struct Block {
 impl Block {
     fn read(
         &mut self,
-        fetch: &mut dyn RemoteFetch,
+        remote: &mut Remote,
         offset: u64,
         buffer: &mut [u8],
         block_bytes: usize,
-    ) -> io::Result<usize> {
+        stop: &AtomicBool,
+    ) -> Result<usize, Failure> {
         if offset < self.start || offset >= self.start + self.data.len() as u64 {
             self.data.resize(block_bytes, 0);
-            let got = fetch.read_at(offset, &mut self.data);
-            self.data
-                .truncate(got.as_ref().map_or(0, |&got| got.min(block_bytes)));
+            let got = remote.read_at(offset, &mut self.data, stop);
+            self.data.truncate(got.unwrap_or(0));
             self.start = offset;
             got?;
         }
@@ -133,7 +198,9 @@ impl StreamReader {
         let state = job.file.wait_ready(&|| interrupt.load(Ordering::SeqCst));
         let size = match state {
             State::Ready => job.file.size(),
-            State::Failed if job.reads_directly() => job.direct().as_ref().map(|f| f.size()),
+            State::Failed if job.reads_directly() => {
+                job.direct().as_ref().map(|remote| remote.size)
+            }
             _ => None,
         };
         if state != State::Ready && size.is_none() {
@@ -164,14 +231,15 @@ impl Read for StreamReader {
                     return Ok(0);
                 }
                 let mut direct = self.job.direct();
-                let fetch = direct.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-                let got = self
-                    .block
-                    .read(&mut **fetch, self.position, buffer, DIRECT_CHUNK_BYTES);
+                let remote = direct.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+                let (at, chunk) = (self.position, DIRECT_CHUNK_BYTES);
+                let got = self.block.read(remote, at, buffer, chunk, &self.interrupt);
                 match got {
-                    Ok(got) if got > 0 => got,
-                    _ => {
-                        *direct = None; // a new request connects again
+                    Ok(got) => got,
+                    Err(_) => {
+                        if !interrupted() {
+                            *direct = None; // a new request connects again
+                        }
                         return Err(io::Error::other("the transfer failed"));
                     }
                 }
@@ -360,24 +428,39 @@ fn download(
     if out.is_cancelled() {
         return Ok(());
     }
-    let mut fetch = (request.open)(out.stop_flag())?;
+    let mut open = request.open;
+    let mut fetch = open(out.stop_flag())?;
     if out.is_cancelled() {
         return Ok(());
     }
     if request.kbps.is_some() {
         return fill_from_command(out, &mut *fetch);
     }
-    if is_mp4_audio_file(&request.path) && !has_mp4_initialization(&mut *fetch) {
+    let size = fetch.size();
+    let mut remote = Remote {
+        open,
+        fetch: Some(fetch),
+        size,
+    };
+    if is_mp4_audio_file(&request.path) && !has_mp4_initialization(&mut remote, out.stop_flag())? {
         return Err(Failure::Unsupported);
     }
-    let size = fetch.size();
-    let result = if size > CAP_BYTES || !has_room_for(out, size, directory) {
+    let mut failure = None;
+    let mut result = if size > CAP_BYTES || !has_room_for(out, size, directory) {
         Err(Failure::TooLarge)
     } else {
-        fill_from_reader(out, size, &mut |at, buffer| fetch.read_at(at, buffer))
+        fill_from_reader(out, size, &mut |at, buffer| {
+            remote.read_at(at, buffer, out.stop_flag()).map_err(|why| {
+                failure = Some(why);
+                io::Error::other("the transfer failed")
+            })
+        })
     };
+    if result == Err(Failure::Transfer) {
+        result = Err(failure.unwrap_or(Failure::Transfer)); // the file may be gone from the server
+    }
     if matches!(result, Err(Failure::TooLarge | Failure::Write)) {
-        *job.direct() = Some(fetch);
+        *job.direct() = Some(remote);
     }
     result
 }
@@ -474,47 +557,47 @@ fn is_mp4_audio_file(path: &str) -> bool {
 
 /// Fragmented MP4 still needs an initialization box; standalone media segments cannot be played. The box budget bounds
 /// the work on junk files made of small boxes, as each one may cost a round trip.
-fn has_mp4_initialization(fetch: &mut dyn RemoteFetch) -> bool {
-    let end = fetch.size();
+fn has_mp4_initialization(remote: &mut Remote, stop: &AtomicBool) -> Result<bool, Failure> {
+    let end = remote.size;
     let mut block = Block::default();
-    let mut read = |at: u64, buffer: &mut [u8]| -> bool {
+    let mut read = |at: u64, buffer: &mut [u8]| -> Result<(), Failure> {
         let mut done = 0;
         while done < buffer.len() {
-            match block.read(fetch, at + done as u64, &mut buffer[done..], 64 * 1024) {
-                Ok(got) if got > 0 => done += got,
-                _ => return false,
-            }
+            let at = at + done as u64;
+            done += block.read(remote, at, &mut buffer[done..], 64 * 1024, stop)?;
         }
-        true
+        Ok(())
     };
     let mut position = 0;
     for _ in 0..4096 {
         let left = end - position;
         let mut header = [0; 8];
-        if left < 8 || !read(position, &mut header) {
-            return false;
+        if left < 8 {
+            return Ok(false);
         }
+        read(position, &mut header)?;
         let [a, b, c, d, kind @ ..] = header;
         let (size, header_size) = match u32::from_be_bytes([a, b, c, d]) {
             0 => (left, 8),
             1 => {
                 let mut large = [0; 8];
-                if left < 16 || !read(position + 8, &mut large) {
-                    return false;
+                if left < 16 {
+                    return Ok(false);
                 }
+                read(position + 8, &mut large)?;
                 (u64::from_be_bytes(large), 16)
             }
             size => (size.into(), 8),
         };
         if size < header_size || size > left {
-            return false;
+            return Ok(false);
         }
         if &kind == b"moov" && size > header_size {
-            return true;
+            return Ok(true);
         }
         position += size;
     }
-    false
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -539,6 +622,7 @@ mod tests {
     }
 
     /// A remote file in memory. `claimed` overrides the size it reports.
+    #[derive(Clone)]
     struct Memory {
         data: Vec<u8>,
         claimed: Option<u64>,
@@ -592,7 +676,7 @@ mod tests {
     }
 
     fn serve(path: &str, fetch: Memory) -> StreamRequest {
-        request(path, Box::new(|_| Ok(Box::new(fetch))))
+        request(path, Box::new(move |_| Ok(Box::new(fetch.clone()))))
     }
 
     /// Connects until it is told to stop, like a server that never answers.
@@ -792,11 +876,22 @@ mod tests {
             memory(data)
         };
         let good = [(b"ftyp", 8), (b"mdat", 200_000), (b"moov", 4)];
-        assert!(has_mp4_initialization(&mut mp4(&good)));
-        assert!(!has_mp4_initialization(&mut mp4(&good[..2])));
-        assert!(!has_mp4_initialization(&mut mp4(&[(b"moov", 0)])));
-        assert!(!has_mp4_initialization(&mut memory(vec![0xff; 40])));
-        assert!(!has_mp4_initialization(&mut memory(Vec::new())));
+        let playable = |fetch: Memory| {
+            let mut remote = Remote {
+                size: fetch.size(),
+                fetch: Some(Box::new(fetch)),
+                open: Box::new(|_| Err(Failure::Connect)),
+            };
+            has_mp4_initialization(&mut remote, &AtomicBool::new(false))
+        };
+        assert_eq!(playable(mp4(&good)), Ok(true));
+        assert_eq!(playable(mp4(&good[..2])), Ok(false));
+        assert_eq!(playable(mp4(&[(b"moov", 0)])), Ok(false));
+        assert_eq!(playable(memory(vec![0xff; 40])), Ok(false));
+        assert_eq!(playable(memory(Vec::new())), Ok(false));
+        let mut broken = mp4(&good);
+        broken.fail_from = 0;
+        assert_eq!(playable(broken), Err(Failure::Transfer)); // not a verdict on the file
         assert!(is_mp4_audio_file("/a/B.M4A") && !is_mp4_audio_file("/a/b.mp3"));
 
         let dir = tempdir().unwrap();
@@ -804,5 +899,130 @@ mod tests {
         let job = cache.acquire(serve("segment.m4a", mp4(&good[..2])));
         assert_eq!(job.file.wait_ready(NEVER), State::Failed);
         assert_eq!(job.file.failure(), Some(Failure::Unsupported));
+    }
+
+    type Reads = Arc<Mutex<Vec<(u64, u64)>>>;
+
+    /// A connection that breaks when `left` bytes were read; `reads` logs the ranges that arrived.
+    struct Flaky {
+        memory: Memory,
+        left: usize,
+        reads: Reads,
+    }
+
+    impl RemoteFetch for Flaky {
+        fn size(&self) -> u64 {
+            self.memory.size()
+        }
+        fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            let room = buffer.len().min(self.left);
+            if room == 0 {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            let got = self.memory.read_at(offset, &mut buffer[..room])?;
+            self.left -= got;
+            self.reads
+                .lock()
+                .unwrap()
+                .push((offset, offset + got as u64));
+            Ok(got)
+        }
+        fn run(&mut self, _: &mut dyn FnMut(&[u8]), _: &AtomicBool) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    fn flaky(memory: Memory, per_connection: usize) -> (StreamRequest, Reads, Arc<AtomicUsize>) {
+        let (reads, opened) = (Reads::default(), Arc::new(AtomicUsize::new(0)));
+        let (log, count) = (reads.clone(), opened.clone());
+        let open = move |_: &AtomicBool| -> Result<Box<dyn RemoteFetch>, Failure> {
+            if count.fetch_add(1, Ordering::SeqCst) % 3 == 1 {
+                return Err(Failure::Connect); // not every attempt gets through
+            }
+            Ok(Box::new(Flaky {
+                memory: memory.clone(),
+                left: per_connection,
+                reads: log.clone(),
+            }))
+        };
+        (request("one.mp3", Box::new(open)), reads, opened)
+    }
+
+    #[test]
+    fn a_dropped_connection_continues_with_what_is_missing() {
+        let dir = tempdir().unwrap();
+        let cache = StreamCache::new(dir.path());
+        let data = pattern(1_000_000);
+        let (request, reads, opened) = flaky(memory(data.clone()), 150_000);
+        let job = cache.acquire(request);
+        assert!(read_all(&job).unwrap() == data);
+        assert!(opened.load(Ordering::SeqCst) >= 7);
+        let mut reads = reads.lock().unwrap().clone();
+        reads.sort_unstable();
+        assert_eq!((reads[0].0, reads.last().unwrap().1), (0, 1_000_000));
+        assert!(reads.windows(2).all(|pair| pair[0].1 == pair[1].0)); // nothing was fetched twice
+
+        // A file that is read directly from the server survives it too.
+        let mut huge = memory(data.clone());
+        huge.claimed = Some(CAP_BYTES + 1);
+        let (mut request, _, opened) = flaky(huge, 150_000);
+        request.path = "huge.mp3".into();
+        let job = cache.acquire(request);
+        let mut reader = StreamReader::open(job.clone(), Arc::default()).unwrap();
+        let mut all = vec![0; data.len()];
+        reader.read_exact(&mut all).unwrap();
+        assert!(all == data && opened.load(Ordering::SeqCst) >= 7);
+        assert!(!job.transfer_failed());
+    }
+
+    #[test]
+    fn reconnecting_ends() {
+        let dir = tempdir().unwrap();
+        let cache = StreamCache::new(dir.path());
+        // The first connection breaks after one chunk; `then` answers the later ones.
+        let job = |then: fn(&AtomicBool) -> Result<Memory, Failure>| {
+            let opened = Arc::new(AtomicUsize::new(0));
+            let count = opened.clone();
+            let open = move |stop: &AtomicBool| -> Result<Box<dyn RemoteFetch>, Failure> {
+                let mut first = memory(pattern(1_000_000));
+                first.fail_from = FIRST_CHUNK_BYTES;
+                match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(Box::new(first)),
+                    _ => Ok(Box::new(then(stop)?)),
+                }
+            };
+            (cache.acquire(request("one.mp3", Box::new(open))), opened)
+        };
+        let failure = |job: &Arc<StreamJob>| {
+            assert!(read_all(job).is_err());
+            job.file.failure()
+        };
+
+        let (gone, opened) = job(|_| Err(Failure::Connect));
+        assert_eq!(failure(&gone), Some(Failure::Transfer));
+        assert!(gone.transfer_failed());
+        assert_eq!(opened.load(Ordering::SeqCst), 1 + RETRY_MS.len());
+
+        let (changed, opened) = job(|_| Ok(memory(pattern(1_000_001))));
+        assert_eq!(failure(&changed), Some(Failure::Transfer));
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+
+        let (deleted, _) = job(|_| Err(Failure::NotFound));
+        assert_eq!(failure(&deleted), Some(Failure::NotFound));
+        assert!(!deleted.transfer_failed());
+
+        let (waiting, opened) = job(|stop| {
+            while !stop.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(1));
+            }
+            Err(Failure::Connect)
+        });
+        while opened.load(Ordering::SeqCst) < 2 {
+            sleep(Duration::from_millis(1));
+        }
+        cache.shutdown();
+        assert!(cache.wait_for_jobs(Duration::from_secs(5)));
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        assert!(waiting.file.is_cancelled());
     }
 }

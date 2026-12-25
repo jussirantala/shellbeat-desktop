@@ -280,6 +280,12 @@ impl GrowingFile {
         self.lock().complete
     }
 
+    /// Whether everything before `offset` has arrived.
+    pub fn has_start(&self, offset: u64) -> bool {
+        let inner = self.lock();
+        inner.complete || inner.have.contiguous_from(0) >= offset
+    }
+
     /// Waits until at least one byte is there. Returns the bytes read, 0 at the end of the file, `None` on failure,
     /// cancel or interruption. Bytes that arrived before a failure can still be read.
     pub fn read(

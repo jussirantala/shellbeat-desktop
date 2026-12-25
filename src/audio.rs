@@ -926,7 +926,11 @@ impl AudioBackend for AudioPlayer {
                 // A decoder that panics on a broken file must not leave the player waiting.
                 let result =
                     catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(BackendError::Media));
-                if let Err(error) = result {
+                if let Err(mut error) = result {
+                    // The player tries again from here, as it does when the output is lost.
+                    if matches!(&source, AudioSource::Stream { job, .. } if job.transfer_failed()) {
+                        error = BackendError::Resource;
+                    }
                     for_thread.fail(error);
                 }
             });
@@ -1415,6 +1419,7 @@ mod tests {
 
     // ---- streams
 
+    #[derive(Clone)]
     struct Slow {
         data: Vec<u8>,
         /// Reads hang until the gate opens.
@@ -1471,7 +1476,7 @@ mod tests {
             kbps,
             start_secs: 0.0,
             bytes_per_second: 192_000,
-            open: Box::new(|_| Ok(Box::new(fetch))),
+            open: Box::new(move |_| Ok(Box::new(fetch.clone()))),
         });
         AudioSource::Stream {
             job,
@@ -1582,7 +1587,7 @@ mod tests {
         };
         let mut rig = Rig::new(STEREO);
         rig.player.load(source, 0, true);
-        rig.wait_for(BackendStatus::Failed(BackendError::Media));
+        rig.wait_for(BackendStatus::Failed(BackendError::Resource)); // the player loads it again
         assert_eq!(job.file.failure(), Some(Failure::Transfer));
     }
 
@@ -1605,5 +1610,96 @@ mod tests {
         assert_eq!(rig.player.position_ms(), 60_000);
         assert_eq!(rig.play_to_end().len(), 2 * 96_000);
         assert_eq!(rig.player.position_ms(), 62_000);
+    }
+
+    #[test]
+    fn a_dropped_connection_is_not_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StreamCache::new(dir.path());
+        let good = Slow::new(wav(48_000, 2, 96_000, ramp));
+        let mut connections = 0;
+        let job = cache.acquire(StreamRequest {
+            source_id: "s".into(),
+            path: "a.wav".into(),
+            kbps: None,
+            start_secs: 0.0,
+            bytes_per_second: 192_000,
+            open: Box::new(move |_| {
+                connections += 1;
+                let mut fetch = good.clone();
+                fetch.fail_from = 100_000 * connections;
+                Ok(Box::new(fetch))
+            }),
+        });
+        let source = AudioSource::Stream {
+            job,
+            name_hint: "a.wav".into(),
+            seekable: true,
+        };
+        let mut rig = Rig::new(STEREO);
+        rig.player.load(source, 0, true);
+        let heard = rig.play_to_end();
+        assert_eq!(heard.len(), 192_000);
+        for (i, sample) in heard.iter().enumerate() {
+            let expected = f32::from(ramp(i as u32 / 2, i as u16 % 2)) / 32768.0;
+            assert_eq!(*sample, expected, "sample {i}");
+        }
+    }
+
+    /// The player then asks for a transcode from the position that was reached.
+    #[test]
+    fn a_broken_transcode_keeps_its_position() {
+        struct Breaks(Vec<u8>, Arc<AtomicBool>);
+        impl RemoteFetch for Breaks {
+            fn size(&self) -> u64 {
+                0
+            }
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn run(&mut self, on_chunk: &mut dyn FnMut(&[u8]), _: &AtomicBool) -> io::Result<()> {
+                on_chunk(&self.0);
+                while !self.1.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wav = write(&dir, "a.wav", &two_tones(48_000));
+        let Some(opus) = encode(&wav, "a.opus", &["-c:a", "libopus", "-page_duration", "1"]) else {
+            return;
+        };
+        let mut data = std::fs::read(opus).unwrap();
+        data.truncate(data.len() / 2);
+        let cache = StreamCache::new(&dir.path().join("stream"));
+        let broken = Arc::new(AtomicBool::new(false));
+        let gate = broken.clone();
+        let job = cache.acquire(StreamRequest {
+            source_id: "s".into(),
+            path: "a.flac".into(),
+            kbps: Some(96),
+            start_secs: 60.0,
+            bytes_per_second: 12_000,
+            open: Box::new(move |_| Ok(Box::new(Breaks(data.clone(), gate.clone())))),
+        });
+        let source = AudioSource::Stream {
+            job,
+            name_hint: "a.flac".into(),
+            seekable: false,
+        };
+        let mut rig = Rig::new(STEREO);
+        rig.player.load(source, 60_000, true);
+        rig.wait_for(BackendStatus::Playing);
+        rig.wait_until(|rig| {
+            rig.pull(0);
+            rig.player.position_ms() >= 60_300
+        });
+        broken.store(true, Ordering::SeqCst);
+        rig.wait_until(|rig| {
+            rig.pull(0);
+            rig.player.status() == BackendStatus::Failed(BackendError::Resource)
+        });
+        assert!((60_300..62_000).contains(&rig.player.position_ms()));
     }
 }
