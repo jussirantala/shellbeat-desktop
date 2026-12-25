@@ -74,6 +74,7 @@ windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Stream
 argon2 = "0.6"
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
 egui_system_font_provider = "0.38"
+futures-util = "0.3"
 hmac = "0.13"
 sha2 = "0.11"
 

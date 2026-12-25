@@ -2,6 +2,7 @@
 //! Secrets are only handed to the SSH library, never logged and never put into error texts.
 
 use std::cell::Cell;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -16,8 +17,10 @@ use data_encoding::{BASE64, HEXUPPER_PERMISSIVE};
 use pkcs8::der::{Decode, Encode, Reader, SliceReader, asn1::OctetStringRef};
 use russh::client::{self, AuthResult, Handle};
 use russh::client::{GexParams, KeyboardInteractiveAuthResponse as Challenge};
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, MethodKind, Preferred, kex, mac};
+use russh::keys::agent::{AgentIdentity, client::AgentClient};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg};
+use russh::keys::{PublicKey, PublicKeyOrCertificate};
+use russh::{AgentAuthError, ChannelMsg, MethodKind, Preferred, kex, mac};
 use russh_sftp::client::{RawSftpSession, error::Error as SftpError};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, SftpString, StatusCode};
 use ssh_key as _;
@@ -62,7 +65,7 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 #[derive(Clone)]
 pub enum Auth {
     Password(String),
-    /// An empty passphrase means none.
+    /// An empty passphrase means none. A public key file and a hardware key log in through the SSH agent.
     Key {
         path: PathBuf,
         passphrase: String,
@@ -292,14 +295,53 @@ async fn connect_socket(target: &SshTarget) -> Result<TcpStream, SshError> {
     ))
 }
 
-/// Reads an OpenSSH, PEM or PuTTY private key.
-fn load_key(path: &Path, passphrase: &str) -> Option<PrivateKey> {
+fn read_key_file(path: &Path) -> Option<String> {
     let mut text = String::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_KEY_FILE_BYTES)
+    let file = File::open(path).ok()?;
+    file.take(MAX_KEY_FILE_BYTES)
         .read_to_string(&mut text)
         .ok()?;
+    Some(text)
+}
+
+/// The key of a file that does not hold the secret itself: a public key, or the handle of a hardware key.
+fn agent_key(path: &Path) -> Option<PublicKey> {
+    let text = read_key_file(path)?;
+    if let Ok(key) = PublicKey::from_openssh(text.trim()) {
+        return Some(key);
+    }
+    let key = PrivateKey::from_openssh(&text).ok()?;
+    let hardware = matches!(
+        key.algorithm(),
+        Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256
+    );
+    hardware.then(|| key.public_key().clone())
+}
+
+/// Where the SSH agent of the system listens.
+fn agent_address() -> Option<OsString> {
+    #[cfg(unix)]
+    let address = std::env::var_os("SSH_AUTH_SOCK");
+    #[cfg(windows)]
+    let address = Some(r"\\.\pipe\openssh-ssh-agent".into());
+    address
+}
+
+#[cfg(unix)]
+async fn connect_agent(address: &OsStr) -> Option<AgentClient<tokio::net::UnixStream>> {
+    AgentClient::connect_uds(address).await.ok()
+}
+
+#[cfg(windows)]
+async fn connect_agent(
+    address: &OsStr,
+) -> Option<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>> {
+    AgentClient::connect_named_pipe(address).await.ok()
+}
+
+/// Reads an OpenSSH, PEM or PuTTY private key.
+fn load_key(path: &Path, passphrase: &str) -> Option<PrivateKey> {
+    let text = read_key_file(path)?;
     let decode = |passphrase| {
         let key = russh::keys::decode_secret_key(&text, passphrase).ok();
         key.or_else(|| decode_other_pem(&text, passphrase))
@@ -445,17 +487,7 @@ async fn authenticate(
             let Some(key) = load_key(path, passphrase).map(Arc::new) else {
                 return Ok(false);
             };
-            // SHA-1 only when the server names nothing better, or takes nothing better.
-            let (sha512, sha256) = (Some(HashAlg::Sha512), Some(HashAlg::Sha256));
-            let hashes = if key.algorithm().is_rsa() {
-                match handle.best_supported_rsa_hash().await? {
-                    Some(best) => vec![best],
-                    None => vec![sha512, sha256, None],
-                }
-            } else {
-                vec![None]
-            };
-            for hash in hashes {
+            for hash in signature_hashes(handle, key.algorithm()).await? {
                 let key = PrivateKeyWithHashAlg::new(key.clone(), hash);
                 if handle.authenticate_publickey(user, key).await?.success() {
                     return Ok(true);
@@ -464,6 +496,56 @@ async fn authenticate(
             Ok(false)
         }
     }
+}
+
+/// The hashes to try with a key, in this order.
+async fn signature_hashes(
+    handle: &Handle<HostKeyCheck>,
+    algorithm: Algorithm,
+) -> Result<Vec<Option<HashAlg>>, russh::Error> {
+    if !algorithm.is_rsa() {
+        return Ok(vec![None]);
+    }
+    // SHA-1 only when the server names nothing better, or takes nothing better.
+    Ok(match handle.best_supported_rsa_hash().await? {
+        Some(best) => vec![best],
+        None => vec![Some(HashAlg::Sha512), Some(HashAlg::Sha256), None],
+    })
+}
+
+/// Logs in with a key that the SSH agent holds. The error is the text to show.
+async fn authenticate_with_agent(
+    handle: &mut Handle<HostKeyCheck>,
+    user: &str,
+    key: &PublicKey,
+    address: Option<&OsStr>,
+) -> Result<bool, &'static str> {
+    let agent = match address {
+        Some(address) => connect_agent(address).await,
+        None => None,
+    };
+    let mut agent = agent.ok_or("This key needs an SSH agent, but none is running")?;
+    let is_key = |identity: &AgentIdentity| match identity {
+        AgentIdentity::PublicKey { key: held, .. } => held.key_data() == key.key_data(),
+        AgentIdentity::Certificate { .. } => false,
+    };
+    // An unreadable list may only mean that the agent also holds a key of an unknown kind. Signing then decides.
+    if let Ok(held) = agent.request_identities().await
+        && !held.iter().any(is_key)
+    {
+        return Err("The SSH agent does not hold this key");
+    }
+    let hashes = signature_hashes(handle, key.algorithm()).await;
+    for hash in hashes.unwrap_or_default() {
+        let login = handle.authenticate_publickey_with(user, key.clone(), hash, &mut agent);
+        match login.await {
+            Ok(result) if result.success() => return Ok(true),
+            Ok(_) => {}
+            Err(AgentAuthError::Key(_)) => return Err("The SSH agent refused to use this key"),
+            Err(AgentAuthError::Send(_)) => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// Keyboard-interactive login. The password answers one hidden prompt; any other question ends the login.
@@ -501,7 +583,7 @@ impl SshClient {
         pinned: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<Self, SshError> {
-        Self::open_with(target, pinned, cancel, LIMITS)
+        Self::open_with(target, pinned, cancel, LIMITS, agent_address())
     }
 
     fn open_with(
@@ -509,6 +591,7 @@ impl SshClient {
         pinned: Option<&str>,
         cancel: &AtomicBool,
         limits: Limits,
+        agent: Option<OsString>,
     ) -> Result<Self, SshError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(SshError::cancelled());
@@ -517,7 +600,7 @@ impl SshClient {
             tokio::select! {
                 biased;
                 _ = wait_for_cancel(cancel) => Err(SshError::cancelled()),
-                result = Self::open_async(target, pinned, limits) => result,
+                result = Self::open_async(target, pinned, limits, agent) => result,
             }
         })
     }
@@ -526,6 +609,7 @@ impl SshClient {
         target: &SshTarget,
         pinned: Option<&str>,
         limits: Limits,
+        agent: Option<OsString>,
     ) -> Result<Self, SshError> {
         let socket = connect_socket(target).await?;
         let pinned = pinned.filter(|p| !p.is_empty()).map(str::to_owned);
@@ -569,20 +653,37 @@ impl SshClient {
             Ok(Err(error)) => return Err(handshake_failed(error.to_string())),
             Err(_) => return Err(handshake_failed("timeout".into())),
         };
-        match timeout(limits.session, authenticate(&mut handle, target)).await {
+        let agent_key = match &target.auth {
+            Auth::Key { path, .. } => agent_key(path),
+            Auth::Password(_) => None,
+        };
+        let login = async {
+            match &agent_key {
+                Some(key) => {
+                    authenticate_with_agent(&mut handle, &target.user, key, agent.as_deref()).await
+                }
+                None => Ok(authenticate(&mut handle, target).await.unwrap_or(false)),
+            }
+        };
+        match timeout(limits.session, login).await {
             Ok(Ok(true)) => {}
-            Ok(_) => {
-                let message = match target.auth {
-                    Auth::Password(_) => "Password authentication failed",
-                    Auth::Key { .. } => "Key authentication failed (wrong key, passphrase or user)",
+            Ok(refused) => {
+                let message = match (refused, &target.auth) {
+                    (Err(message), _) => message,
+                    (_, Auth::Password(_)) => "Password authentication failed",
+                    (_, Auth::Key { .. }) => {
+                        "Key authentication failed (wrong key, passphrase or user)"
+                    }
                 };
                 return Err(fail(Status::AuthFailed, message.into()));
             }
             Err(_) => {
-                return Err(fail(
-                    Status::ConnectFailed,
-                    "The server stopped answering".into(),
-                ));
+                let message = if agent_key.is_some() {
+                    "The server or the SSH agent stopped answering"
+                } else {
+                    "The server stopped answering"
+                };
+                return Err(fail(Status::ConnectFailed, message.into()));
             }
         }
         let aborted = watch::Sender::new(false);
@@ -1045,7 +1146,7 @@ impl Seek for RemoteReader {
 #[cfg(test)]
 pub(crate) mod test_server {
     use super::*;
-    use russh::keys::{Algorithm, PublicKey, key::safe_rng};
+    use russh::keys::key::safe_rng;
     use russh::server::{self, Auth as Reply, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
     use russh::{Channel, ChannelId};
     use russh_sftp::protocol::{Attrs, Data, File, Handle as SftpReply, Name};
@@ -1467,7 +1568,6 @@ pub(crate) mod test_server {
 mod tests {
     use super::test_server::*;
     use super::*;
-    use russh::keys::PublicKey;
 
     static GO: AtomicBool = AtomicBool::new(false);
 
@@ -1790,6 +1890,94 @@ mod tests {
         }
     }
 
+    /// An SSH agent that starts empty, and its address.
+    fn start_agent(folder: &Path) -> OsString {
+        use futures_util::stream::unfold;
+        use russh::keys::agent::server::serve;
+        let _runtime = RUNTIME.enter();
+        #[cfg(unix)]
+        let (address, clients) = {
+            let address = folder.join("agent");
+            let listener = tokio::net::UnixListener::bind(&address).unwrap();
+            let clients = unfold(listener, |listener| async {
+                let client = listener.accept().await.map(|(client, _)| client);
+                Some((client, listener))
+            });
+            (address.into_os_string(), clients)
+        };
+        #[cfg(windows)]
+        let (address, clients) = {
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            let address = OsString::from(format!(r"\\.\pipe\shellbeat-test-{name}"));
+            let first = ServerOptions::new().create(&address).unwrap();
+            let clients = unfold((first, address.clone()), |(pipe, address)| async {
+                let connected = pipe.connect().await;
+                let next = ServerOptions::new().create(&address).unwrap();
+                Some((connected.map(|()| pipe), (next, address)))
+            });
+            (address, clients)
+        };
+        RUNTIME.spawn(serve(Box::pin(clients), ()));
+        address
+    }
+
+    #[test]
+    fn keys_in_an_agent() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = quiet_server();
+        let agent = start_agent(folder.path());
+        let login = |path: &Path, agent: &OsStr| {
+            let target = server.target(Auth::Key {
+                path: path.to_owned(),
+                passphrase: String::new(),
+            });
+            let pin = Some(&*server.fingerprint);
+            let agent = Some(agent.to_owned());
+            let opened = SshClient::open_with(&target, pin, &GO, LIMITS, agent);
+            opened.map(|_| ()).map_err(|e| (e.status, e.message))
+        };
+        let refused = |text: &str| Err((Status::AuthFailed, text.to_owned()));
+        let missing = "The SSH agent does not hold this key";
+        for (name, kind) in KEY_TYPES {
+            let path = folder.path().join(name);
+            let public = make_key(&path, "", kind);
+            let key = load_key(&path, "").unwrap();
+            // Settings keep a copy under another name, so the suffix must not matter.
+            let copy = folder.path().join("copy");
+            std::fs::rename(path.with_extension("pub"), &copy).unwrap();
+            assert_eq!(login(&copy, &agent), refused(missing));
+            RUNTIME.block_on(async {
+                let mut agent = connect_agent(&agent).await.unwrap();
+                agent.add_identity(&key, &[]).await.unwrap();
+            });
+            let failed = "Key authentication failed (wrong key, passphrase or user)";
+            assert_eq!(login(&copy, &agent), refused(failed));
+            *server.shared.client_key.lock().unwrap() = Some(public);
+            assert_eq!(login(&copy, &agent), Ok(()), "{name}");
+            let nowhere = folder.path().join("nowhere");
+            let none = "This key needs an SSH agent, but none is running";
+            assert_eq!(login(&copy, nowhere.as_os_str()), refused(none));
+        }
+        let logins = server.logins();
+        assert!(logins.iter().any(|l| l.starts_with("rsa-sha2-512 ")));
+
+        // The file of a hardware key: recognised with and without a passphrase.
+        use russh::keys::ssh_key::{LineEnding, private, public};
+        let public = public::Ed25519PublicKey([7; 32]);
+        let handle = private::SkEd25519::new(public.into(), 1, [1, 2, 3]).unwrap();
+        let key = PrivateKey::from(handle);
+        let locked = key
+            .encrypt(&mut russh::keys::key::safe_rng(), PHRASE)
+            .unwrap();
+        let path = folder.path().join("hardware");
+        for file in [&key, &locked] {
+            std::fs::write(&path, file.to_openssh(LineEnding::LF).unwrap()).unwrap();
+            assert_eq!(agent_key(&path).as_ref(), Some(key.public_key()));
+            assert_eq!(login(&path, &agent), refused(missing));
+        }
+    }
+
     #[test]
     fn keyboard_interactive_answers_one_hidden_prompt() {
         let ask = |shown: bool| ("Password: ".into(), shown);
@@ -1928,7 +2116,7 @@ mod tests {
         let server = quiet_server();
         server.add("/a", "a");
         let target = server.target(password(PASS));
-        let open = || SshClient::open_with(&target, Some(&server.fingerprint), &GO, limits);
+        let open = || SshClient::open_with(&target, Some(&server.fingerprint), &GO, limits, None);
 
         let client = open().unwrap();
         let idle = client.exec("hang", b"", &mut |_| {}, &GO).unwrap_err();
@@ -1946,7 +2134,7 @@ mod tests {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut target = target.clone();
         target.port = silent.local_addr().unwrap().port();
-        let error = SshClient::open_with(&target, None, &GO, limits)
+        let error = SshClient::open_with(&target, None, &GO, limits, None)
             .err()
             .unwrap();
         assert!(error.message.contains("timeout"), "{error}");
