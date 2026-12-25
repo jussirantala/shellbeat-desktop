@@ -25,6 +25,8 @@ messages, enable the hooks with `tools/install-hooks.sh`, and run `tools/check.s
 ## License
 
 Shellbeat Desktop is licensed under the PolyForm Noncommercial License 1.0.0, see [LICENSE.md](LICENSE.md).
+The bundled Source Sans 3 font has its own licence, the SIL Open Font License, see
+[assets/fonts/OFL.txt](assets/fonts/OFL.txt).
 
 ## Support
 
