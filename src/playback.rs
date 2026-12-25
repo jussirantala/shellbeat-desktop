@@ -398,6 +398,12 @@ impl<B: AudioBackend> Player<B> {
         self.waiting_for_encoder
     }
 
+    /// The current track cannot be played.
+    pub fn playback_failed(&self) -> bool {
+        self.playback_failed
+    }
+
+    /// Also for a moment after a failed track was skipped.
     pub fn show_playback_error(&self) -> bool {
         self.playback_failed || self.notice_timer != Timer::Off
     }
@@ -411,6 +417,9 @@ impl<B: AudioBackend> Player<B> {
         if self.skip_failed {
             return Some(Duration::ZERO);
         }
+        // Nothing changes by itself while paused.
+        let watched =
+            self.loaded && (self.playing() || self.backend.status() == BackendStatus::Loading);
         let timers = [
             self.save_timer,
             self.notice_timer,
@@ -425,7 +434,7 @@ impl<B: AudioBackend> Player<B> {
                 Timer::Armed => Some(Duration::ZERO),
                 Timer::Due(at) => Some(at.saturating_duration_since(now)),
             })
-            .chain(self.loaded.then_some(STATUS_POLL))
+            .chain(watched.then_some(STATUS_POLL))
             .min()
     }
 

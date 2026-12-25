@@ -34,10 +34,11 @@ pub enum Icon {
     Check,
     Warning,
     MiniPlayer,
+    Grid,
 }
 
 impl Icon {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Play,
         Self::Pause,
         Self::Next,
@@ -65,6 +66,7 @@ impl Icon {
         Self::Check,
         Self::Warning,
         Self::MiniPlayer,
+        Self::Grid,
     ];
 
     /// Draws the outline into the largest square centred in `rect`.
@@ -199,6 +201,11 @@ impl Icon {
                 pen.closed(&[[12.0, 3.0], [22.0, 20.5], [2.0, 20.5]], 1.6);
                 pen.line(&[[12.0, 9.5], [12.0, 14.5]]);
                 pen.dot([12.0, 17.3], 0.9);
+            }
+            Self::Grid => {
+                for (x, y) in [(3.5, 3.5), (13.5, 3.5), (3.5, 13.5), (13.5, 13.5)] {
+                    pen.rounded_rect([x, y], [x + 7.0, y + 7.0], 1.0);
+                }
             }
             Self::MiniPlayer => {
                 pen.rounded_rect([2.5, 4.5], [21.5, 19.5], 1.6);

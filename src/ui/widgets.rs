@@ -366,7 +366,12 @@ pub fn track_row(
         match lead {
             Lead::Text(number) => {
                 let font = theme::light(theme::BODY_SIZE);
-                text_at(ui, start, Align2::LEFT_CENTER, number, font, SECONDARY);
+                let color = if state.unavailable {
+                    SECONDARY.gamma_multiply(0.4)
+                } else {
+                    SECONDARY
+                };
+                text_at(ui, start, Align2::LEFT_CENTER, number, font, color);
             }
             Lead::Equaliser { running } => {
                 let bars = Rect::from_center_size(
