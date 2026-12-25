@@ -440,8 +440,7 @@ pub fn show_mini(ui: &mut Ui, now: &NowPlaying) -> Vec<Action> {
             let crop = above.size() / above.size().max_elem();
             let shape = cover.size / cover.size.min_elem();
             let uv = Rect::from_center_size(egui::pos2(0.5, 0.5), crop / shape);
-            let dimmed = Color32::from_white_alpha(115);
-            ui.painter().image(cover.id, above, uv, dimmed);
+            ui.painter().image(cover.id, above, uv, Color32::WHITE);
         } else {
             let side = Vec2::splat(all.width() * 0.34);
             let note = Rect::from_center_size(above.center(), side);
@@ -452,8 +451,13 @@ pub fn show_mini(ui: &mut Ui, now: &NowPlaying) -> Vec<Action> {
         mini_idle(ui, now, all, &mut actions);
     }
     let restore = Rect::from_min_size(all.right_top() + vec2(-42.0, 6.0), Vec2::splat(36.0));
+    if now.has_track {
+        // Readable on a bright cover.
+        let disc = Color32::from_black_alpha(140);
+        ui.painter().circle_filled(restore.center(), 18.0, disc);
+    }
     let button = IconButton::new(Icon::MiniPlayer, tr("Open the main window"));
-    if ui.put(restore, button.toggle(false)).clicked() {
+    if ui.put(restore, button).clicked() {
         actions.push(Action::MiniPlayer(false));
     }
     actions
