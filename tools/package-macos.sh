@@ -34,5 +34,12 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 
 ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -ov -volname Shellbeat -srcfolder "$work/image" -format UDZO "dist/Shellbeat-$version-macos.dmg"
-echo "dist/Shellbeat-$version-macos.dmg"
+image="dist/Shellbeat-$version-macos.dmg"
+# On GitHub's machines this fails now and then with "Resource busy".
+tries=5
+until hdiutil create -ov -volname Shellbeat -srcfolder "$work/image" -format UDZO "$image"; do
+  tries=$((tries - 1))
+  [ $tries -gt 0 ] || exit 1
+  sleep 5
+done
+echo "$image"
