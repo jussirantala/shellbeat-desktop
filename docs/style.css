@@ -1,0 +1,68 @@
+/* The colours and the font of the application. The Pages workflow copies the fonts here. */
+@font-face { font-family: "Source Sans 3"; src: url("fonts/SourceSans3-Light.ttf"); font-weight: 300; font-display: swap; }
+@font-face { font-family: "Source Sans 3"; src: url("fonts/SourceSans3-Regular.ttf"); font-weight: 400; font-display: swap; }
+
+:root { --text: #fff; --soft: #b9c4cc; --highlight: #8affff; --strip: #00cce5; --line: #ffffff24; color-scheme: dark; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; color: var(--text); font: 300 1.25rem/1.55 "Source Sans 3", system-ui, sans-serif;
+  background: #02060f radial-gradient(70rem 40rem at 85% 0, #06305c 0, transparent 70%) no-repeat;
+  border-top: 5px solid var(--strip);
+}
+img { max-width: 100%; height: auto; display: block; }
+a { color: var(--highlight); text-underline-offset: .2em; }
+a:focus-visible { outline: 2px solid var(--highlight); outline-offset: 4px; border-radius: 4px; }
+h1, h2, h3 { font-weight: 300; line-height: 1.15; margin: 0; text-wrap: balance; }
+h1 { font-size: clamp(2.4rem, 5.4vw, 4.25rem); max-width: 17ch; }
+h2 { font-size: clamp(1.8rem, 3vw, 2.5rem); color: var(--highlight); }
+h3 { font-size: 1.5rem; }
+p { margin: 1rem 0 0; }
+code { font-size: .9em; }
+.top, main, footer { width: min(76rem, 100% - 2.5rem); margin-inline: auto; }
+.skip { position: absolute; left: -999rem; }
+.skip:focus { left: 1rem; top: 1rem; }
+
+.top { display: flex; flex-wrap: wrap; gap: .5rem 2rem; justify-content: space-between; align-items: center; padding: 1.25rem 0; }
+.top a { color: var(--text); text-decoration: none; }
+.top a:hover { color: var(--highlight); }
+.brand { display: flex; gap: .7rem; align-items: center; }
+.brand img { border-radius: 7px; }
+nav { display: flex; gap: 1.5rem; font-size: 1.1rem; }
+
+.hero { padding-top: clamp(2.5rem, 7vw, 5.5rem); }
+.lead { max-width: 40rem; font-size: 1.4rem; color: var(--soft); }
+.actions { display: flex; flex-wrap: wrap; gap: .8rem 1.5rem; align-items: center; margin-top: 2rem; color: var(--soft); font-size: 1.1rem; }
+.button { display: inline-block; padding: .6rem 1.8rem; border-radius: 6px; background: var(--highlight); color: #02222b; font-weight: 400; font-size: 1.25rem; text-decoration: none; }
+.button:hover { background: #fff; }
+.stage { position: relative; margin-top: clamp(2.5rem, 6vw, 4.5rem); padding-bottom: 3rem; }
+.window, .row img, .mini { border-radius: 8px; border: 1px solid var(--line); }
+.window { width: 93%; }
+.mini { position: absolute; right: 0; bottom: 0; width: 19%; box-shadow: 0 1rem 3rem #000c; }
+
+.row { display: grid; grid-template-columns: 2fr 3fr; gap: clamp(1.5rem, 5vw, 4.5rem); align-items: center; margin-top: clamp(4.5rem, 10vw, 8rem); }
+.row p, .install > p, dd, li { color: var(--soft); }
+.flip { grid-template-columns: 3fr 2fr; }
+.flip > div { order: 1; }
+
+.facts { margin-top: clamp(4.5rem, 10vw, 8rem); }
+dl { margin: 1.5rem 0 0; }
+dl div { display: grid; grid-template-columns: 13rem 1fr; gap: .2rem 2rem; padding: .8rem 0; border-top: 1px solid var(--line); }
+dd { margin: 0; max-width: 42rem; }
+
+.install { margin-top: clamp(4.5rem, 10vw, 8rem); scroll-margin-top: 2rem; }
+.systems { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem clamp(2rem, 6vw, 5rem); margin: 2rem 0; }
+ol { padding-left: 1.3rem; margin: .8rem 0 0; }
+li { margin-top: .4rem; }
+
+footer { margin-top: 6rem; padding: 1.5rem 0 3rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 1.1rem; }
+footer p { margin: .3rem 0 0; }
+
+@media (max-width: 48rem) {
+  .row, .flip, .systems, dl div { grid-template-columns: 1fr; }
+  .flip > div { order: 0; }
+  .window { width: 100%; }
+  .stage { padding-bottom: 5rem; }
+  .mini { width: 32%; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

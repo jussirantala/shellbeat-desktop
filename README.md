@@ -4,6 +4,8 @@ A music player for macOS and Windows that plays your music straight from an SSH/
 folders. It is the desktop version of [Shellbeat](https://github.com/jussirantala/harbour-shellbeat) for
 Sailfish OS. The server needs no extra software, only SSH.
 
+Website: <https://jussirantala.github.io/shellbeat-desktop/>, made from `docs/` and published after every change there.
+
 ![Album list and the playing track](docs/albums.png)
 
 ## Features

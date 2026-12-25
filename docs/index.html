@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shellbeat Desktop: your music over SSH, on macOS and Windows</title>
+<meta name="description" content="A music player for macOS and Windows that plays your collection straight from an SSH/SFTP server and from local folders.">
+<meta name="theme-color" content="#020a1c">
+<meta property="og:title" content="Shellbeat Desktop">
+<meta property="og:description" content="Plays your music straight from an SSH/SFTP server and from local folders.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://jussirantala.github.io/shellbeat-desktop/">
+<meta property="og:image" content="https://jussirantala.github.io/shellbeat-desktop/albums-grid.jpg">
+<link rel="canonical" href="https://jussirantala.github.io/shellbeat-desktop/">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="./"><img src="icon.png" alt="" width="32" height="32">Shellbeat Desktop</a>
+  <nav aria-label="Main">
+    <a href="#features">Features</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/jussirantala/shellbeat-desktop">Source</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <h1>Your music stays on your server. Play it from your desk.</h1>
+    <p class="lead">Shellbeat plays your collection straight from any machine you can reach over SSH, and from folders on your computer. The server needs nothing but SSH and your files.</p>
+    <p class="actions">
+      <a class="button" href="https://github.com/jussirantala/shellbeat-desktop/releases/latest">Download</a>
+      <span>macOS 11 or Windows 10 (x64), or newer. Free for noncommercial use.</span>
+    </p>
+    <div class="stage">
+      <img class="window" src="albums-grid.jpg" width="1600" height="1000" alt="The album grid, with the playing track and its controls on the right">
+      <img class="mini" src="mini.png" width="313" height="500" alt="The mini player: cover, title, progress, pause and next">
+    </div>
+  </section>
+
+  <div id="features">
+    <section class="row">
+      <div>
+        <h2>One library from many places</h2>
+        <p>Servers and local folders become one list of artists and albums that you can search. When the same track exists twice, you see the better copy.</p>
+        <p>Switch a source off and its music disappears. Switch it on and it is back at once, without a new scan.</p>
+      </div>
+      <img src="album-menu.jpg" width="1600" height="1000" loading="lazy" alt="An album with the menu of a track: play, play next, add to queue, add to playlist, download">
+    </section>
+
+    <section class="row flip">
+      <div>
+        <h2>Lyrics beside the album</h2>
+        <p>Shellbeat reads lyrics from the tags or from a file next to the track. Timed lyrics follow the song.</p>
+        <p>Covers come from your files too. Looking either up online is off until you turn it on.</p>
+      </div>
+      <img src="album-lyrics.jpg" width="1600" height="1000" loading="lazy" alt="The lyrics of the playing track next to the track list of its album">
+    </section>
+
+    <section class="row">
+      <div>
+        <h2>Made for slow connections</h2>
+        <p>Tracks download ahead of the music, and playback goes on after the connection drops.</p>
+        <p>On a metered link, Data saver streams a smaller Opus version. It needs <code>ffmpeg</code> on the server.</p>
+      </div>
+      <img src="settings.jpg" width="1600" height="1000" loading="lazy" alt="Settings for streaming quality, duplicates and online features">
+    </section>
+
+    <section class="facts" aria-labelledby="details">
+      <h2 id="details">The details</h2>
+      <dl>
+        <div><dt>Formats</dt><dd>MP3, AAC and HE-AAC, ALAC, FLAC, Ogg Vorbis, Opus, WAV and AIFF</dd></div>
+        <div><dt>Sign-in</dt><dd>Password, private key (OpenSSH, PEM, PuTTY) or SSH agent</dd></div>
+        <div><dt>Server identity</dt><dd>You approve the key fingerprint before the first login. If the key changes, Shellbeat stops.</dd></div>
+        <div><dt>Your files</dt><dd>Shellbeat never writes to the server. You can save a copy of a track to your computer.</dd></div>
+        <div><dt>Passwords</dt><dd>Kept in the macOS Keychain or the Windows Credential Manager</dd></div>
+        <div><dt>Playback</dt><dd>Queue, shuffle, repeat, media keys, mini player and playlists with M3U8 export</dd></div>
+        <div><dt>Languages</dt><dd>English and Finnish</dd></div>
+      </dl>
+    </section>
+  </div>
+
+  <section id="install" class="install">
+    <h2>Install</h2>
+    <p>The packages are not signed with a paid certificate, so your system warns you the first time.</p>
+    <div class="systems">
+      <div>
+        <h3>macOS</h3>
+        <ol>
+          <li>Download the <code>.dmg</code>, open it and drag Shellbeat to Applications.</li>
+          <li>Try to open Shellbeat once.</li>
+          <li>Choose System Settings &gt; Privacy &amp; Security &gt; Open Anyway.</li>
+        </ol>
+      </div>
+      <div>
+        <h3>Windows</h3>
+        <ol>
+          <li>Download the <code>.zip</code> and unpack it.</li>
+          <li>Start <code>Shellbeat.exe</code>.</li>
+          <li>In the SmartScreen window, choose More info &gt; Run anyway.</li>
+        </ol>
+      </div>
+    </div>
+    <p><a class="button" href="https://github.com/jussirantala/shellbeat-desktop/releases/latest">Download</a></p>
+  </section>
+</main>
+
+<footer>
+  <p>Using Sailfish OS? <a href="https://jussirantala.github.io/harbour-shellbeat/">Shellbeat for your phone</a> came first.</p>
+  <p><a href="https://github.com/jussirantala/shellbeat-desktop/issues">Report a problem</a> · <a href="https://github.com/jussirantala/shellbeat-desktop/blob/main/LICENSE.md">PolyForm Noncommercial 1.0.0</a></p>
+</footer>
+</body>
+</html>
