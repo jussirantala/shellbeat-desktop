@@ -45,7 +45,7 @@ The program is in English and Finnish.
 
 ## Install
 
-Needs macOS 11 or Windows 11 (x64). Once a version is out, download it from the
+Needs macOS 11 or Windows 10 (x64), or newer. Once a version is out, download it from the
 [Releases](https://github.com/jussirantala/shellbeat-desktop/releases) page. The packages are not signed with a paid
 certificate, so the system warns once:
 
