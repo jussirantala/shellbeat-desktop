@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use directories::UserDirs;
 
+use super::files::shown_path;
 use super::{Library, LibraryEvent, cached};
 use crate::i18n::{tr, tr_args};
 use crate::m3u::{M3uEntry, build_m3u8, m3u_file_name, sftp_uri};
@@ -87,7 +88,7 @@ impl Library {
             let available = self.refresh(&mut entry);
             let track = &mut entry.track;
             if track.title.is_empty() {
-                track.title = file_stem(&track.path).to_owned();
+                track.title = file_stem(&shown_path(&track.source, &track.path)).to_owned();
             }
             PlaylistEntryRow {
                 position,

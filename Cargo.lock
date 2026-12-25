@@ -4930,6 +4930,7 @@ dependencies = [
  "fdk-aac-sys",
  "flate2",
  "fs4",
+ "futures-util",
  "hmac",
  "if-addrs",
  "image",

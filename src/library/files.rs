@@ -10,6 +10,7 @@ use crate::i18n::tr;
 use crate::index::is_in_folder;
 use crate::lyrics::{LyricsResult, find_lyrics};
 use crate::scan_local::decode_path;
+use crate::ssh;
 use crate::tags::file_name;
 
 /// The running download or the last one.
@@ -57,13 +58,18 @@ impl Library {
         if !folder.is_dir() {
             return error("Choose a writable download folder.");
         }
-        let name = file_name(path);
+        let shown = shown_path(source, path);
+        let name = file_name(&shown);
         if !is_plain_name(name) {
             return error("This track has an invalid filename.");
         }
         let (access, reporter) = (self.access.clone(), self.reporter.clone());
         let (from, track) = (source.to_owned(), path.to_owned());
-        let destination = folder.join(decode_path(name));
+        let destination = folder.join(if source.is_empty() {
+            decode_path(file_name(path))
+        } else {
+            name.into()
+        });
         let cancel = self.spawn(
             true,
             move |cancel| {
@@ -159,6 +165,15 @@ impl Library {
             move |_| find_lyrics(&track, online, &pool.files, &cache_dir),
             move |result| Message::Lyrics(id, file, result),
         );
+    }
+}
+
+/// The path of a track as text for people.
+pub(super) fn shown_path(source: &str, path: &str) -> String {
+    if source.is_empty() {
+        decode_path(path).to_string_lossy().into_owned()
+    } else {
+        ssh::shown_path(path)
     }
 }
 

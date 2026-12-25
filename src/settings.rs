@@ -411,8 +411,11 @@ pub fn import_key(dir: &Path, id: &str, source: &Path) -> Result<(), &'static st
     })?;
     let contains = |text: &[u8]| data.windows(text.len()).any(|w| w == text);
     let is_key = contains(b"-----BEGIN") && contains(b"PRIVATE KEY-----"); // check:allow-secret (format test, no key)
-    if !is_key {
-        return Err("The file is not a PEM or OpenSSH private key");
+    // A public key names one that the SSH agent holds.
+    let text = str::from_utf8(&data).unwrap_or_default().trim();
+    let is_public = russh::keys::PublicKey::from_openssh(text).is_ok();
+    if !is_key && !is_public && !data.starts_with(b"PuTTY-User-Key-File-") {
+        return Err("The file is not a PEM, OpenSSH or PuTTY key");
     }
     create_private_dir(dir)
         .and_then(|()| create_private_dir(&dir.join("keys")))
@@ -685,13 +688,16 @@ mod tests {
         let import = || import_key(&data, &id, &file);
         assert_eq!(import(), Err("The file cannot be read"));
         fs::write(&file, "hello").unwrap();
-        assert_eq!(
-            import(),
-            Err("The file is not a PEM or OpenSSH private key")
-        );
+        assert_eq!(import(), Err("The file is not a PEM, OpenSSH or PuTTY key"));
         fs::write(&file, vec![b'x'; 65537]).unwrap();
         assert_eq!(import(), Err("The file is too large to be a private key"));
         assert!(!has_key(&data, &id));
+        let public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f me@home\n";
+        let putty = "PuTTY-User-Key-File-3: ssh-ed25519\n"; // check:allow-secret (only the first line)
+        for text in [public, putty] {
+            fs::write(&file, text).unwrap();
+            assert_eq!(import(), Ok(()));
+        }
         let fake = "-----BEGIN FAKE PRIVATE KEY-----\nnot a key\n"; // check:allow-secret
         fs::write(&file, fake).unwrap();
         assert_eq!(import_key(&data, "../x", &file), Err("Invalid source"));

@@ -508,8 +508,24 @@ const FINNISH: &[(&str, &str)] = &[
     ),
     ("The file cannot be read", "Tiedostoa ei voi lukea"),
     (
-        "The file is not a PEM or OpenSSH private key",
-        "Tiedosto ei ole PEM- tai OpenSSH-muotoinen yksityinen avain",
+        "This key needs an SSH agent, but none is running",
+        "Tämä avain tarvitsee SSH-agentin, mutta sellainen ei ole käynnissä",
+    ),
+    (
+        "The SSH agent does not hold this key",
+        "SSH-agentilla ei ole tätä avainta",
+    ),
+    (
+        "The SSH agent refused to use this key",
+        "SSH-agentti kieltäytyi käyttämästä tätä avainta",
+    ),
+    (
+        "The server or the SSH agent stopped answering",
+        "Palvelin tai SSH-agentti lakkasi vastaamasta",
+    ),
+    (
+        "The file is not a PEM, OpenSSH or PuTTY key",
+        "Tiedosto ei ole PEM-, OpenSSH- tai PuTTY-muotoinen avain",
     ),
     (
         "The file is too large to be a private key",

@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::grouping::music_brainz_ids;
 use crate::model::{ScanMode, SftpSource, Track};
 use crate::source_connect::{ConnectContext, has_alternative, open_source};
-use crate::ssh::{RemoteReader, SshClient};
+use crate::ssh::{RemoteReader, SshClient, Status, shown_path};
 use crate::tags;
 use crate::transcode::option_safe_path;
 
@@ -273,7 +273,7 @@ fn read_tags(
                         let (mut track, mut bytes) = (None, 0);
                         if let Ok(file) = client.open_file(path) {
                             let mut reader = RemoteReader::new(file);
-                            let read = tags::read_track(&mut reader, path);
+                            let read = tags::read_track(&mut reader, &shown_path(path));
                             bytes = reader.bytes_transferred();
                             track = (!reader.failed()).then_some(read);
                         }
@@ -314,6 +314,9 @@ fn list_music(
         let entries = match client.list_dir(&folder) {
             Ok(entries) => entries,
             Err(error) if depth == 0 => return Err(ScanError::CannotListRoot(error.message)),
+            Err(error) if error.status == Status::ConnectFailed => {
+                return Err(ScanError::ConnectionLost);
+            }
             Err(_) => {
                 complete = false;
                 continue;
@@ -367,24 +370,34 @@ pub fn ffprobe_check_command() -> String {
 
 /// Reads NUL-separated paths from stdin and prints one JSON object per line and file.
 fn ffprobe_scan_command() -> String {
-    const TAGS: &str = r"title,artist,author,copyright,album,album_artist,albumartist,album\ artist,track,date,musicbrainz_artistid,musicbrainz_albumartistid,musicbrainz_albumid,musicbrainz\ artist\ id,musicbrainz\ album\ artist\ id,musicbrainz\ album\ id";
+    const TAGS: &str = r"title,artist,album,album_artist,albumartist,album\ artist,track,date,musicbrainz_artistid,musicbrainz_albumartistid,musicbrainz_albumid,musicbrainz\ artist\ id,musicbrainz\ album\ artist\ id,musicbrainz\ album\ id";
     // ffprobe spreads its JSON over several lines; newlines inside values are escaped as \n, so deleting the raw ones
-    // and ending with one gives exactly one line per file.
+    // and ending with one gives exactly one line per file. Four run at once where xargs can do that; a line longer than
+    // a pipe takes in one piece may be torn by another, does not parse then, and its file is read over SFTP.
     format!(
         "{REMOTE_PATH_SETUP}command -v ffprobe >/dev/null 2>&1 || exit 127; \
-         exec xargs -0 -n 1 sh -c '{{ ffprobe -v error -select_streams a:0 -show_entries \
+         p=; printf x | xargs -P 4 sh -c : 2>/dev/null && p='-P 4'; \
+         exec xargs $p -0 -n 1 sh -c 'r=$(ffprobe -v error -select_streams a:0 -show_entries \
          stream=codec_name,sample_rate:format=filename,duration,bit_rate:format_tags={TAGS}:stream_tags={TAGS} \
-         -of json \"$1\" </dev/null 2>/dev/null | tr -d \"\\n\"; echo; }}' sh"
+         -of json \"$1\" </dev/null 2>/dev/null | tr -d \"\\n\"); printf \"%s\\n\" \"$r\"' sh"
     )
 }
 
-/// Stdin of the scan command, and the original path of every path in it. Paths with NUL or newline are left out.
+/// WAV and AIFF can hold two sets of tags, and ffprobe does not tell them apart.
+fn has_two_tag_sets(path: &str) -> bool {
+    matches!(tags::suffix(path).as_str(), "wav" | "aif" | "aiff" | "aifc")
+}
+
+/// Stdin of the scan command, and the original path of every path in it. Left out are paths with NUL or
+/// newline, those with escaped bytes, which ffprobe would not print back unchanged, and files with two sets of tags.
 fn encode_probe_paths<'a>(
     paths: impl Iterator<Item = &'a String>,
 ) -> (Vec<u8>, HashMap<String, String>) {
     let mut stdin = Vec::new();
     let mut sent = HashMap::new();
-    for path in paths.filter(|p| !p.is_empty() && !p.contains(['\0', '\n'])) {
+    for path in paths
+        .filter(|p| !p.is_empty() && !p.contains(['\0', '\n', '\u{ffff}']) && !has_two_tag_sets(p))
+    {
         let safe = option_safe_path(path);
         stdin.extend_from_slice(safe.as_bytes());
         stdin.push(0);
@@ -433,14 +446,10 @@ fn parse_probe_line(line: &[u8]) -> Option<Track> {
         let name = path.rsplit('/').next().unwrap_or(path);
         title = name.rsplit_once('.').map_or(name, |(stem, _)| stem).into();
     }
-    // ffprobe's names for the AUTH and (c) chunks, which `read_track` takes too.
-    let is_aiff = tags::suffix(path).starts_with("aif");
-    let names = ["artist", "author"];
-    let mut artist = read(if is_aiff { &names } else { &names[..1] });
+    let mut artist = read(&["artist"]);
     if artist.is_empty() {
         artist.clone_from(&album_artist);
     }
-    let dates = ["date", "copyright"];
     let track = read(&["track"]);
     let track = track.split('/').next().unwrap_or_default().trim();
     let duration: f64 = format["duration"]
@@ -461,7 +470,7 @@ fn parse_probe_line(line: &[u8]) -> Option<Track> {
             .next()
             .unwrap_or_default(),
         number: track.parse().ok().filter(|n| *n < 10_000).unwrap_or(0),
-        year: tags::parse_tag_year(&read(if is_aiff { &dates } else { &dates[..1] })),
+        year: tags::parse_tag_year(&read(&["date"])),
         duration_secs: if duration > 0.0 && duration < 1e6 {
             duration.round() as u32
         } else {
@@ -522,14 +531,6 @@ mod tests {
         );
         assert_eq!((&*t.title, &*t.artist), ("Stream song", "Solo"));
         assert_eq!((&*t.album, &*t.album_artist), ("Mix", "Various Artists"));
-
-        // Only AIFF has its artist and year under these names.
-        for (name, artist, year) in [("a.aifc", "Author", 1988), ("a.mp3", "", 0)] {
-            let t = parse(&format!(
-                r#"{{"streams":[{{"codec_name":"pcm_mulaw"}}],"format":{{"filename":"/m/{name}","tags":{{"author":"Author","copyright":"1988 Label"}}}}}}"#
-            ));
-            assert_eq!((&*t.artist, t.year, t.lossless), (artist, year, false));
-        }
 
         for bad in [
             "",
@@ -864,6 +865,33 @@ mod tests {
         setup.source.root = "/locked".into();
         let error = setup.scan(&|_| {}).unwrap_err();
         assert!(matches!(error, ScanError::CannotListRoot(_)), "{error}");
+    }
+
+    #[test]
+    fn a_server_that_dies_while_listing_fails_the_scan() {
+        let mut setup = Setup::new(probe);
+        setup.source.root = "/".into();
+        setup.server.add("/a.mp3", "a");
+        setup.server.add("/dying/b.mp3", "b");
+        // Nothing new to read, so only the listing can tell.
+        setup.cache("/a.mp3", 1);
+        assert_eq!(setup.scan(&|_| {}), Err(ScanError::ConnectionLost));
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_are_scanned() {
+        let mut setup = Setup::new(probe);
+        let path = "/music/\u{ffff}C4/Bj\u{ffff}F6rk.mp3";
+        setup.server.add(path, "untagged");
+        let scan = setup.scan(&|_| {}).unwrap();
+        assert_eq!((scan.mode, scan.error.clone()), (ScanSource::Sftp, None));
+        assert_eq!(paths(&scan, "Bj\u{fffd}rk"), [path]);
+        setup.cached = scan
+            .tracks
+            .into_iter()
+            .map(|t| (t.path.clone(), t))
+            .collect();
+        assert_eq!(setup.scan(&|_| {}).unwrap().mode, ScanSource::Cached);
     }
 
     #[test]
