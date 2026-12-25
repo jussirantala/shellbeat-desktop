@@ -4,7 +4,7 @@
 #   1. Set "version" in Cargo.toml to X.Y.Z, run cargo build, and commit both Cargo files.
 #   2. git tag -a vX.Y.Z -m "Shellbeat Desktop X.Y.Z" && git push origin vX.Y.Z
 #
-# The tag must equal the version in Cargo.toml. Tags containing "-" (v0.1.0-beta1) become pre-releases.
+# A tag on a commit whose message skips CI builds nothing. The tag must equal the version in Cargo.toml. Tags containing "-" (v0.1.0-beta1) become pre-releases.
 # "Run workflow" on the Actions page builds the packages without publishing them.
 
 name: Build and release
