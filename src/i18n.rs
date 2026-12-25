@@ -178,6 +178,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Choose location", "Valitse sijainti"),
     ("Choose private key", "Valitse yksityinen avain"),
     ("Clear queue", "Tyhjennä jono"),
+    ("Clear search", "Tyhjennä haku"),
     ("Clearing queue", "Tyhjennetään jonoa"),
     (
         "Connected, but the music folder was not found.",
@@ -234,6 +235,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Download canceled.", "Lataus peruttu."),
     ("Downloading original…", "Ladataan alkuperäistä tiedostoa…"),
     ("Downloads", "Lataukset"),
+    ("Drag to reorder", "Siirrä kappaletta"),
     ("Edit SFTP server", "Muokkaa SFTP-palvelinta"),
     ("Enter a host name", "Anna palvelimen nimi"),
     ("Enter a user name", "Anna käyttäjätunnus"),
@@ -315,9 +317,11 @@ const FINNISH: &[(&str, &str)] = &[
         "Maximum · 320 kbps · about 144 MB/h",
         "Maksimi · 320 kbps · noin 144 Mt/h",
     ),
+    ("Mini player", "Minisoitin"),
     ("Move down", "Siirrä alas"),
     ("Move up", "Siirrä ylös"),
     ("Music", "Musiikki"),
+    ("Mute", "Mykistä"),
     ("Name", "Nimi"),
     (
         "Never run commands on the server; read tags over SFTP.",
@@ -325,6 +329,7 @@ const FINNISH: &[(&str, &str)] = &[
     ),
     ("New playlist", "Uusi soittolista"),
     ("New playlist…", "Uusi soittolista…"),
+    ("Next", "Seuraava"),
     ("No SFTP servers yet.", "Ei vielä SFTP-palvelimia."),
     (
         "No accessible download folders",
@@ -374,6 +379,7 @@ const FINNISH: &[(&str, &str)] = &[
         "Open Sources to add music",
         "Lisää musiikkia avaamalla Lähteet",
     ),
+    ("Open the main window", "Avaa pääikkuna"),
     ("Opus %1 kbps · Data saver", "Opus %1 kbps · Datansäästö"),
     ("Original", "Alkuperäinen"),
     (
@@ -381,6 +387,7 @@ const FINNISH: &[(&str, &str)] = &[
         "Alkuperäinen tiedosto tallennettu.",
     ),
     ("Password", "Salasana"),
+    ("Pause", "Tauko"),
     (
         "Pick a key file. It is copied into the app's private storage.",
         "Valitse avaintiedosto. Se kopioidaan sovelluksen yksityiseen tallennustilaan.",
@@ -399,6 +406,8 @@ const FINNISH: &[(&str, &str)] = &[
     ("Playlist not found", "Soittolistaa ei löydy"),
     ("Playlists", "Soittolistat"),
     ("Port", "Portti"),
+    ("Position", "Kohta"),
+    ("Previous", "Edellinen"),
     ("Private key", "Yksityinen avain"),
     ("Quality", "Laatu"),
     ("Queue", "Jono"),
@@ -409,6 +418,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Removing server", "Poistetaan palvelinta"),
     ("Rename", "Nimeä uudelleen"),
     ("Rename playlist", "Nimeä soittolista uudelleen"),
+    ("Repeat", "Toista uudelleen"),
     ("Repeat all", "Toista kaikki uudelleen"),
     ("Repeat one", "Toista yksi uudelleen"),
     ("Replace private key…", "Vaihda yksityinen avain…"),
@@ -536,6 +546,7 @@ const FINNISH: &[(&str, &str)] = &[
         "Kappale ei ole enää käytettävissä.",
     ),
     ("Track download status", "Latauksen tila"),
+    ("Track menu", "Kappaleen valikko"),
     (
         "Trust the host key of the main address first. The alternative address is only used when it presents the same key.",
         "Luota ensin pääosoitteen isäntäavaimeen. Vaihtoehtoista osoitetta käytetään vain, jos se tarjoaa saman avaimen.",
@@ -548,8 +559,10 @@ const FINNISH: &[(&str, &str)] = &[
     ("Trusted key:", "Luotettu avain:"),
     ("Unavailable", "Ei käytettävissä"),
     ("Unavailable folders: %1", "Kansiot eivät käytettävissä: %1"),
+    ("Undo", "Kumoa"),
     ("Unknown album", "Tuntematon albumi"),
     ("Unknown artist", "Tuntematon artisti"),
+    ("Unmute", "Poista mykistys"),
     ("Up one level", "Ylempään kansioon"),
     ("Updating library…", "Päivitetään kirjastoa…"),
     (
@@ -569,6 +582,7 @@ const FINNISH: &[(&str, &str)] = &[
         "Very high · 256 kbps · about 115 MB/h",
         "Erittäin korkea · 256 kbps · noin 115 Mt/h",
     ),
+    ("Volume", "Äänenvoimakkuus"),
     (
         "WARNING: the alternative address (%1) presents a different host key than the main address. It will not be used.",
         "VAROITUS: vaihtoehtoinen osoite (%1) tarjoaa eri isäntäavaimen kuin pääosoite. Sitä ei käytetä.",
