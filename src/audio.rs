@@ -1011,7 +1011,7 @@ impl AudioBackend for AudioPlayer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::growing::Failure;
     use crate::stream_cache::{RemoteFetch, StreamCache, StreamRequest};
@@ -1117,7 +1117,12 @@ mod tests {
     }
 
     /// 16-bit WAV with one value per frame and channel.
-    fn wav(rate: u32, channels: u16, frames: u32, value: impl Fn(u32, u16) -> i16) -> Vec<u8> {
+    pub(crate) fn wav(
+        rate: u32,
+        channels: u16,
+        frames: u32,
+        value: impl Fn(u32, u16) -> i16,
+    ) -> Vec<u8> {
         let size = frames * u32::from(channels) * 2;
         let mut out = Vec::new();
         out.extend(b"RIFF");
