@@ -1,5 +1,6 @@
 //! The egui application.
 
+pub mod app;
 pub mod background;
 pub mod context;
 pub mod icons;
@@ -8,16 +9,24 @@ pub mod shell;
 pub mod theme;
 pub mod widgets;
 
-use crate::settings;
+use crate::audio::AudioPlayer;
+use crate::library::{Library, LibraryConfig};
+use crate::playback::Player;
+use crate::settings::{self, KeyringSecrets};
+use app::App;
 use eframe::egui::{
-    self, Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportBuilder, ViewportCommand, WindowLevel, pos2, vec2,
+    self, Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui,
+    ViewportBuilder, pos2,
 };
-use shell::{Action, Content, NowPlaying, Page, Shell};
+use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+use std::error::Error;
+use std::ffi::c_void;
+use std::sync::Arc;
 
 const ICON: &[u8] = include_bytes!("../../assets/icon.png");
 /// Storage key: present while the mini player is open, with the size of the main window to go back to.
 const MINI_KEY: &str = "mini";
+const GRID_KEY: &str = "album grid";
 
 /// Opens the window and runs until it is closed.
 pub fn run() -> eframe::Result {
@@ -39,7 +48,7 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "Shellbeat",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(Window::new(cc)?))),
     )
 }
 
@@ -61,96 +70,59 @@ fn paint_logo(painter: &Painter, rect: Rect) {
     painter.image(texture.id(), rect, uv, Color32::WHITE);
 }
 
-struct App {
-    shell: Shell,
-    now: NowPlaying,
-    /// The size of the main window while the mini player is shown.
-    mini: Option<Vec2>,
-}
+struct Window(App);
 
-impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
+impl Window {
+    fn new(cc: &eframe::CreationContext) -> Result<Self, Box<dyn Error + Send + Sync>> {
         theme::apply(&cc.egui_ctx);
-        let mini = cc
-            .storage
-            .and_then(|storage| eframe::get_value::<Option<[f32; 2]>>(storage, MINI_KEY))
-            .flatten()
-            .map(Vec2::from);
-        if mini.is_some() {
-            enter_mini(&cc.egui_ctx);
-        }
-        Self {
-            shell: Shell::default(),
-            now: NowPlaying::default(),
-            mini,
-        }
-    }
-
-    fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
-        if on {
-            self.mini = Some(ctx.content_rect().size());
-            enter_mini(ctx);
-        } else if let Some(size) = self.mini.take() {
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
-            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::INFINITY));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size.max(shell::MIN_SIZE)));
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(shell::MIN_SIZE));
-        }
-    }
-}
-
-fn enter_mini(ctx: &egui::Context) {
-    ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-    ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(200.0, 320.0)));
-    ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(shell::MINI_SIZE * 1.6));
-    ctx.send_viewport_cmd(ViewportCommand::InnerSize(shell::MINI_SIZE));
-    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
-}
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let actions = if self.mini.is_some() {
-            shell::show_mini(ui, &self.now)
-        } else {
-            self.shell.show(ui, &self.now, &mut Placeholder)
-        };
-        for action in actions {
-            if let Action::MiniPlayer(on) = action {
-                self.set_mini(ui.ctx(), on);
+        let ctx = cc.egui_ctx.clone();
+        let library = Library::open(LibraryConfig {
+            data_dir: settings::data_dir()?,
+            cache_dir: settings::cache_dir()?,
+            secrets: Arc::new(KeyringSecrets),
+            wake: Arc::new(move || ctx.request_repaint()),
+        })?;
+        let mut app = App::new(library, Player::new(AudioPlayer::default()));
+        app.connect_media_controls(&cc.egui_ctx, window_handle(cc));
+        if let Some(storage) = cc.storage {
+            app.pages().grid = eframe::get_value(storage, GRID_KEY).unwrap_or_default();
+            let mini = eframe::get_value::<Option<[f32; 2]>>(storage, MINI_KEY).flatten();
+            if let Some(size) = mini {
+                app.open_mini(&cc.egui_ctx, size.into());
             }
         }
+        Ok(Self(app))
+    }
+}
+
+fn window_handle(cc: &eframe::CreationContext) -> Option<*mut c_void> {
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut c_void),
+        _ => None,
+    }
+}
+
+impl eframe::App for Window {
+    /// Also called while the window is hidden, so the music goes on.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.0.update(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.0.show(ui);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let size = self.mini.map(|size| [size.x, size.y]);
+        let size = self.0.mini().map(|size| [size.x, size.y]);
         eframe::set_value(storage, MINI_KEY, &size);
+        eframe::set_value(storage, GRID_KEY, &self.0.pages().grid);
+    }
+
+    fn on_exit(&mut self) {
+        self.0.shutdown();
     }
 
     fn persist_egui_memory(&self) -> bool {
         false
     }
-}
-
-/// Stands in for the pages until they exist.
-struct Placeholder;
-
-impl Content for Placeholder {
-    fn page(&mut self, ui: &mut Ui, page: Page) {
-        use crate::i18n::tr;
-        widgets::page_header(ui, page.title(), "");
-        let (text, hint) = match page {
-            Page::Playlists => ("No playlists yet", ""),
-            Page::Queue => (
-                "The queue is empty",
-                "Use Play next or Add to queue from a track, album or artist",
-            ),
-            Page::Settings => ("", ""),
-            _ => ("No music sources yet", ""),
-        };
-        widgets::empty_state(ui, tr(text), tr(hint));
-    }
-
-    fn lyrics(&mut self, _ui: &mut Ui) {}
-
-    fn track_menu(&mut self, _ui: &mut Ui) {}
 }

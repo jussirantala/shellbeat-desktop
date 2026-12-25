@@ -5,6 +5,23 @@ plays your music straight from an SSH/SFTP server and from local folders.
 
 **Status:** in development. There is no release to install yet.
 
+## Shortcuts
+
+Use Cmd on macOS and Ctrl on Windows.
+
+| Keys | Action |
+|---|---|
+| Space | Play or pause |
+| Cmd/Ctrl+Left, Right | Previous, next track |
+| Shift+Left, Right | Seek 10 seconds |
+| Cmd/Ctrl+Up, Down | Volume |
+| Cmd/Ctrl+1 to 6 | Artists, Albums, Playlists, Queue, Sources, Settings |
+| Cmd/Ctrl+, | Settings |
+| Cmd/Ctrl+F | Search |
+| Esc, Alt+Left, Cmd/Ctrl+[, mouse back button | Back |
+| Cmd/Ctrl+click, Shift+click, Cmd/Ctrl+A | Select several artists, albums or tracks |
+| Delete | Remove the focused row of the queue or a playlist |
+
 ## Build
 
 Needs [Rust](https://rustup.rs) and CMake.

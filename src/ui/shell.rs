@@ -9,7 +9,7 @@ use crate::model::Repeat;
 use crate::playback::{Command, format_time};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui,
-    UiBuilder, Vec2, ViewportCommand, vec2,
+    UiBuilder, Vec2, ViewportCommand, text::LayoutJob, vec2,
 };
 
 pub const MIN_SIZE: Vec2 = vec2(720.0, 480.0);
@@ -93,6 +93,10 @@ pub struct NowPlaying {
     /// The idle mini player: a status line, and whether there is anything to shuffle.
     pub library_status: String,
     pub can_shuffle_all: bool,
+    /// The track has lyrics, so a click on the cover shows them.
+    pub lyrics_found: bool,
+    /// Where the lyrics come from, such as "Source: LRCLIB".
+    pub lyrics_source: String,
 }
 
 impl NowPlaying {
@@ -117,6 +121,10 @@ pub enum Action {
     ShuffleAll,
     /// Switches between the main window and the mini player.
     MiniPlayer(bool),
+    /// A page of the sidebar, also when it is already open.
+    Open(Page),
+    /// Lyrics or, with false, the cover in the Now playing panel.
+    ShowLyrics(bool),
 }
 
 /// The parts that the application fills in.
@@ -124,6 +132,8 @@ pub trait Content {
     fn page(&mut self, ui: &mut Ui, page: Page);
     /// Lyrics in place of the cover; `ui` is as large as the cover.
     fn lyrics(&mut self, ui: &mut Ui);
+    /// Called in place of [`Self::lyrics`] while the cover shows; must not draw anything.
+    fn hidden_lyrics(&mut self, _ui: &mut Ui) {}
     /// Entries of the menu in the Now playing panel, made with [`widgets::menu_item`].
     fn track_menu(&mut self, ui: &mut Ui);
 }
@@ -156,7 +166,7 @@ impl Shell {
         let panel = if wide { PANEL } else { 0.0 };
         let (page, panel) = rest.split_left_right_at_x(rest.right() - panel);
 
-        area(ui, sidebar, "sidebar", |ui| self.sidebar(ui));
+        area(ui, sidebar, "sidebar", |ui| self.sidebar(ui, &mut actions));
         if self.now_playing {
             area(ui, page, "now playing", |ui| {
                 self.panel(ui, now, content, &mut actions);
@@ -180,7 +190,7 @@ impl Shell {
         actions
     }
 
-    fn sidebar(&mut self, ui: &mut Ui) {
+    fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha(50));
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -191,12 +201,13 @@ impl Shell {
             }
             let selected = self.page == page && !self.now_playing;
             if widgets::sidebar_item(ui, page.icon(), page.title(), selected).clicked() {
-                self.page = page;
                 self.now_playing = false;
+                actions.push(Action::Open(page));
             }
         }
     }
 
+    /// Now playing: the cover above the rest, or beside it where the room is wider than high.
     fn panel(
         &mut self,
         ui: &mut Ui,
@@ -206,80 +217,129 @@ impl Shell {
     ) {
         // Everything but the cover: header, texts, slider, transport and format card.
         const OTHER: f32 = 398.0;
-        let available = ui.available_size();
-        let side = (available.x - 2.0 * MARGIN).min((available.y - OTHER).max(130.0));
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let header = widgets::page_header(ui, tr("Now playing"), "").rect;
-            let menu =
-                Rect::from_min_size(header.min + vec2(MARGIN - 8.0, 13.0), Vec2::splat(36.0));
-            ui.scope_builder(UiBuilder::new().max_rect(menu), |ui| {
-                let button = IconButton::new(Icon::More, tr("Track menu"));
-                widgets::menu_button(ui, button, |ui| content.track_menu(ui));
-            });
-            ui.add_space(4.0);
-            ui.vertical_centered(|ui| {
-                // Lyrics need the full width even when the window is too low for a large cover.
-                let width = if self.lyrics {
-                    available.x - 2.0 * MARGIN
-                } else {
-                    side
-                };
-                let (rect, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
-                if self.lyrics {
-                    area(ui, rect, "lyrics", |ui| content.lyrics(ui));
-                } else {
-                    now.art().paint(ui.painter(), rect);
-                }
-                ui.add_space(10.0);
-                let text = if self.lyrics {
-                    "Show cover"
-                } else {
-                    "Show lyrics"
-                };
-                if widgets::wide_button(ui, tr(text)).clicked() {
-                    self.lyrics = !self.lyrics;
-                }
-                ui.add_space(4.0);
-                ui.set_max_width(available.x - 2.0 * MARGIN);
-                let title = RichText::new(&now.title).size(theme::LARGE_SIZE);
-                ui.add(Label::new(title.color(HIGHLIGHT)).truncate());
-                let names = [now.artist.as_str(), now.album.as_str()];
-                let names = names.into_iter().filter(|name| !name.is_empty());
-                let names = names.collect::<Vec<_>>().join(" · ");
-                ui.add(Label::new(RichText::new(names).color(SECONDARY)).truncate());
-            });
-            let shown = position_slider(ui, now, false, actions);
-            let times = vec2(available.x, 18.0);
-            let (rect, _) = ui.allocate_exact_size(times, Sense::hover());
-            let rect = rect.shrink2(vec2(MARGIN, 0.0));
-            let font = theme::light(theme::SMALL_SIZE);
-            for (align, text, color) in [
-                (Align2::LEFT_TOP, format_time(shown), SECONDARY),
-                (Align2::CENTER_TOP, now.buffering.clone(), HIGHLIGHT),
-                (Align2::RIGHT_TOP, format_time(now.duration_ms), SECONDARY),
-            ] {
-                let at = align.pos_in_rect(&rect);
-                ui.painter().text(at, align, text, font.clone(), color);
-            }
-            centered_row(ui, TRANSPORT_LARGE, 46.0, |ui| {
-                transport(ui, now, true, actions);
-            });
-            ui.add_space(8.0);
-            let bounds = ui.available_rect_before_wrap();
-            let bounds = bounds.shrink2(vec2(MARGIN, 0.0));
-            if !(now.source.is_empty() && now.details.is_empty()) {
-                ui.scope_builder(UiBuilder::new().max_rect(bounds), |ui| {
-                    widgets::card(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let source = RichText::new(&now.source).size(theme::BODY_SIZE - 1.0);
-                        ui.add(Label::new(source.color(HIGHLIGHT)).truncate());
-                        ui.label(RichText::new(&now.details).small().color(SECONDARY));
-                    });
+        let all = ui.available_rect_before_wrap();
+        let beside = all.width() > all.height();
+        let details = if beside {
+            let side = (all.height() - 2.0 * MARGIN).min(all.width() * 0.45);
+            let left = all.with_max_x(all.left() + side + 2.0 * MARGIN);
+            let cover = Rect::from_center_size(left.center(), Vec2::splat(side));
+            self.cover_or_lyrics(ui, cover, now, content, actions);
+            all.with_min_x(left.right())
+        } else {
+            all
+        };
+        area(ui, details, "details", |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let header = widgets::page_header(ui, tr("Now playing"), "").rect;
+                let menu =
+                    Rect::from_min_size(header.min + vec2(MARGIN - 8.0, 13.0), Vec2::splat(36.0));
+                ui.scope_builder(UiBuilder::new().max_rect(menu), |ui| {
+                    let button = IconButton::new(Icon::More, tr("Track menu"));
+                    widgets::menu_button(ui, button, |ui| content.track_menu(ui));
                 });
-            }
-            ui.add_space(MARGIN);
+                if !beside {
+                    ui.add_space(4.0);
+                    let width = all.width() - 2.0 * MARGIN;
+                    let side = width.min((all.height() - OTHER).max(130.0));
+                    let (rect, _) = ui.allocate_exact_size(vec2(all.width(), side), Sense::hover());
+                    // Lyrics need the full width even when the window is too low for a large cover.
+                    let width = if self.lyrics { width } else { side };
+                    let rect = Rect::from_center_size(rect.center(), vec2(width, side));
+                    self.cover_or_lyrics(ui, rect, now, content, actions);
+                    ui.add_space(10.0);
+                }
+                self.details(ui, now, details.width(), actions);
+            });
         });
+    }
+
+    fn cover_or_lyrics(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        now: &NowPlaying,
+        content: &mut dyn Content,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.lyrics {
+            area(ui, rect, "lyrics", |ui| content.lyrics(ui));
+            // Not a widget over the lyrics: it would keep them from scrolling. The bar at their edge is left out.
+            let text = rect.with_max_x(rect.right() - 12.0);
+            let clicked = ui.input(|input| input.pointer.primary_clicked());
+            if clicked && now.lyrics_found && ui.rect_contains_pointer(text) {
+                actions.push(Action::ShowLyrics(false));
+            }
+            return;
+        }
+        now.art().paint(ui.painter(), rect);
+        area(ui, rect, "lyrics", |ui| content.hidden_lyrics(ui));
+        if now.lyrics_found {
+            let cover = ui.interact(rect, ui.unique_id().with("cover"), Sense::CLICK);
+            if cover.on_hover_text(tr("Show lyrics")).clicked() {
+                actions.push(Action::ShowLyrics(true));
+            }
+        }
+    }
+
+    /// What stands under or beside the cover.
+    fn details(&self, ui: &mut Ui, now: &NowPlaying, width: f32, actions: &mut Vec<Action>) {
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(width - 2.0 * MARGIN);
+            if self.lyrics && !now.lyrics_source.is_empty() {
+                let source = RichText::new(&now.lyrics_source).small();
+                ui.add(Label::new(source.color(SECONDARY)).truncate());
+            }
+            let text = if self.lyrics {
+                "Show cover"
+            } else {
+                "Show lyrics"
+            };
+            if widgets::wide_button(ui, tr(text)).clicked() {
+                actions.push(Action::ShowLyrics(!self.lyrics));
+            }
+            ui.add_space(4.0);
+            let font = theme::light(theme::LARGE_SIZE);
+            let room = ui.available_width();
+            let mut title = LayoutJob::simple(now.title.clone(), font, HIGHLIGHT, room);
+            title.wrap.max_rows = 2;
+            title.halign = Align::Center;
+            ui.label(title);
+            let names = [now.artist.as_str(), now.album.as_str()];
+            let names = names.into_iter().filter(|name| !name.is_empty());
+            let names = names.collect::<Vec<_>>().join(" · ");
+            ui.add(Label::new(RichText::new(names).color(SECONDARY)).truncate());
+        });
+        let shown = position_slider(ui, now, false, actions);
+        let times = vec2(width, 18.0);
+        let (rect, _) = ui.allocate_exact_size(times, Sense::hover());
+        let rect = rect.shrink2(vec2(MARGIN, 0.0));
+        let font = theme::light(theme::SMALL_SIZE);
+        for (align, text, color) in [
+            (Align2::LEFT_TOP, format_time(shown), SECONDARY),
+            (Align2::CENTER_TOP, now.buffering.clone(), HIGHLIGHT),
+            (Align2::RIGHT_TOP, format_time(now.duration_ms), SECONDARY),
+        ] {
+            let at = align.pos_in_rect(&rect);
+            ui.painter().text(at, align, text, font.clone(), color);
+        }
+        centered_row(ui, TRANSPORT_LARGE, 46.0, |ui| {
+            transport(ui, now, true, actions);
+        });
+        ui.add_space(8.0);
+        let bounds = ui.available_rect_before_wrap();
+        let bounds = bounds.shrink2(vec2(MARGIN, 0.0));
+        if !(now.source.is_empty() && now.details.is_empty()) {
+            ui.scope_builder(UiBuilder::new().max_rect(bounds), |ui| {
+                widgets::card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let source = RichText::new(&now.source).size(theme::BODY_SIZE - 1.0);
+                    ui.add(Label::new(source.color(HIGHLIGHT)).truncate());
+                    ui.label(RichText::new(&now.details).small().color(SECONDARY));
+                });
+            });
+        }
+        ui.add_space(MARGIN);
     }
 
     fn player_bar(&mut self, ui: &mut Ui, now: &NowPlaying, wide: bool, actions: &mut Vec<Action>) {
