@@ -118,6 +118,7 @@ const FINNISH: &[(&str, &str)] = &[
         "A smaller audio stream for SFTP tracks. Nothing is saved on the server. Needs ffmpeg on the server.",
         "Pienempi äänivirta SFTP-kappaleille. Palvelimelle ei tallenneta mitään. Palvelimelle on asennettava ffmpeg.",
     ),
+    ("About", "Tietoja"),
     ("Add SFTP server", "Lisää SFTP-palvelin"),
     ("Add local folder", "Lisää paikallinen kansio"),
     ("Add this folder", "Lisää tämä kansio"),
@@ -147,6 +148,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Artist, album or track", "Artisti, albumi tai kappale"),
     ("Artists", "Artistit"),
     ("Automatic", "Automaattinen"),
+    ("Back", "Takaisin"),
     (
         "Balanced · 96 kbps · about 43 MB/h",
         "Tasapainoinen · 96 kbps · noin 43 Mt/h",
@@ -184,6 +186,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Clear queue", "Tyhjennä jono"),
     ("Clear search", "Tyhjennä haku"),
     ("Clearing queue", "Tyhjennetään jonoa"),
+    ("Close", "Sulje"),
     (
         "Connected, but the music folder was not found.",
         "Yhteys toimii, mutta musiikkikansiota ei löytynyt.",
@@ -240,6 +243,10 @@ const FINNISH: &[(&str, &str)] = &[
     ("Downloading original…", "Ladataan alkuperäistä tiedostoa…"),
     ("Downloads", "Lataukset"),
     ("Drag to reorder", "Siirrä kappaletta"),
+    (
+        "Drop folders here to add them",
+        "Lisää kansiot pudottamalla ne tähän",
+    ),
     ("Edit SFTP server", "Muokkaa SFTP-palvelinta"),
     ("Enter a host name", "Anna palvelimen nimi"),
     ("Enter a user name", "Anna käyttäjätunnus"),
@@ -264,6 +271,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Find tabs", "Etsi tabit"),
     ("Go to album", "Siirry albumiin"),
     ("Guitar", "Kitara"),
+    ("Hide", "Piilota"),
     ("Hide duplicates", "Piilota kaksoiskappaleet"),
     (
         "High · 128 kbps · about 58 MB/h",
@@ -297,6 +305,7 @@ const FINNISH: &[(&str, &str)] = &[
     ),
     ("Language", "Kieli"),
     ("Library", "Kirjasto"),
+    ("License: %1", "Lisenssi: %1"),
     (
         "Listing folders (%1), %2 music files",
         "Käydään läpi kansioita (%1), %2 musiikkitiedostoa",
@@ -321,6 +330,7 @@ const FINNISH: &[(&str, &str)] = &[
         "Maximum · 320 kbps · about 144 MB/h",
         "Maksimi · 320 kbps · noin 144 Mt/h",
     ),
+    ("Menu of %1", "Valikko: %1"),
     ("Mini player", "Minisoitin"),
     ("Move down", "Siirrä alas"),
     ("Move up", "Siirrä ylös"),
@@ -418,6 +428,10 @@ const FINNISH: &[(&str, &str)] = &[
     ("Remote music folder", "Musiikkikansio palvelimella"),
     ("Remove", "Poista"),
     ("Remove server", "Poista palvelin"),
+    (
+        "Remove the saved passphrase",
+        "Poista tallennettu tunnuslause",
+    ),
     ("Removing", "Poistetaan"),
     ("Removing server", "Poistetaan palvelinta"),
     ("Rename", "Nimeä uudelleen"),
@@ -532,6 +546,7 @@ const FINNISH: &[(&str, &str)] = &[
         "The system keychain could not be used",
         "Järjestelmän avainnippua ei voitu käyttää",
     ),
+    ("Third-party notices", "Kolmansien osapuolten lisenssit"),
     (
         "This folder could not be added.",
         "Tätä kansiota ei voitu lisätä.",
@@ -582,6 +597,7 @@ const FINNISH: &[(&str, &str)] = &[
         "Esimerkiksi VPN-osoite. Käytetään, kun pääosoitteeseen ei saada yhteyttä.",
     ),
     ("User name", "Käyttäjätunnus"),
+    ("Version %1", "Versio %1"),
     (
         "Very high · 256 kbps · about 115 MB/h",
         "Erittäin korkea · 256 kbps · noin 115 Mt/h",
