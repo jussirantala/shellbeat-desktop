@@ -422,9 +422,15 @@ fn nothing_is_added_around_the_music() {
         let mut rig = Rig::new(STEREO);
         rig.load(&path, 0);
         let heard = rig.play_to_end();
-        assert_eq!(heard.len(), 192_000, "{name}");
-        // A fragmented file does not say how long it is.
-        let duration = (name != "fragmented.m4a").then_some(2000);
+        // A fragmented file does not say how long it is, and from ffmpeg 9.1 on not how much of its last frame is music.
+        let fragmented = name == "fragmented.m4a";
+        let padding = if fragmented { 0..2048 } else { 0..1 };
+        let extra = heard.len().checked_sub(192_000);
+        assert!(
+            extra.is_some_and(|n| padding.contains(&n)),
+            "{name}: {extra:?}"
+        );
+        let duration = (!fragmented).then_some(2000);
         assert_eq!(rig.player.duration_ms(), duration, "{name}");
         // One frame too early or late makes a difference of 0.018 here, and the codecs stay below 0.006.
         for at in [0, 50_000, 190_000] {

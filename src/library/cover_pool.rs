@@ -80,8 +80,9 @@ impl CoverPool {
             // A decoder that panics on a broken picture must not end the worker.
             let load = || self.covers.load(&request, online, &self.files);
             let image = catch_unwind(AssertUnwindSafe(load)).unwrap_or(None);
-            report((request.clone(), image));
+            // First, or a new request made on this report would be dropped.
             lock(&self.queue).loading.retain(|other| *other != request);
+            report((request, image));
         }
     }
 
