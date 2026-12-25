@@ -1,9 +1,57 @@
 # Shellbeat Desktop
 
-Desktop version of [Shellbeat](https://github.com/jussirantala/harbour-shellbeat), a music player that
-plays your music straight from an SSH/SFTP server and from local folders.
+A music player for macOS and Windows that plays your music straight from an SSH/SFTP server and from local
+folders. It is the desktop version of [Shellbeat](https://github.com/jussirantala/harbour-shellbeat) for
+Sailfish OS. The server needs no extra software, only SSH.
 
-**Status:** in development. There is no release to install yet.
+![Album list and the playing track](docs/albums.png)
+
+**Status:** ready for its first release; there is nothing to install yet.
+
+## Features
+
+**Library**
+- Merges SFTP servers and local folders into one library of artists, albums and tracks, with search.
+- Hides duplicates: a local copy wins, then lossless audio, then the higher bit rate.
+- Each source has its own switch. Switched off, it disappears from the library without losing its index.
+- Reads tags on the server when it has `ffprobe`, otherwise from parts of each file over SFTP. Rescans read
+  only what changed.
+- Playlists, with M3U8 export; the queue can be reordered and saved as a playlist.
+- Select several artists, albums or tracks to play, queue or add them to a playlist.
+
+**Playback**
+- MP3, AAC and HE-AAC, ALAC, FLAC, Ogg Vorbis, Opus, WAV and AIFF, without added silence around the music.
+- Downloads a server track ahead of playback, continues after a lost connection, and seeks anywhere at once.
+- **Data saver:** a smaller Opus stream (needs `ffmpeg` on the server).
+- Shuffle, repeat, media keys and the system's media controls, a mini player, and the queue and position from
+  last time.
+
+**Covers and lyrics**
+- From the files and their folders. Lyrics can be plain or synchronized.
+- Optional online lookups, all off by default: covers (MusicBrainz, Cover Art Archive), lyrics (LRCLIB) and a
+  guitar tab search in the browser.
+
+**Servers**
+- Password, private key (OpenSSH, PEM, PuTTY) or SSH agent. To use a key in the agent, choose its `.pub` file;
+  hardware keys work the same way.
+- Shows a new server's key fingerprint before the first login and stops when the key changes.
+- An alternative address, for example a VPN one, for when the main address cannot be reached.
+- Passwords are kept in the macOS Keychain or the Windows Credential Manager.
+- Save a copy of a track to your computer. Shellbeat never writes to the server.
+
+The program is in English and Finnish.
+
+![Lyrics next to the tracks of an album](docs/album-lyrics.png)
+
+## Install
+
+Needs macOS 11 or Windows 11 (x64). Once a version is out, download it from the
+[Releases](https://github.com/jussirantala/shellbeat-desktop/releases) page. The packages are not signed with a paid
+certificate, so the system warns once:
+
+- **macOS:** open the disk image and drag Shellbeat to Applications. After the first try to open it, choose
+  System Settings > Privacy & Security > Open Anyway.
+- **Windows:** unpack the zip and start `Shellbeat.exe`. In the SmartScreen window choose More info > Run anyway.
 
 ## Shortcuts
 
