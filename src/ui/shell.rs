@@ -166,7 +166,9 @@ impl Shell {
         let panel = if wide { PANEL } else { 0.0 };
         let (page, panel) = rest.split_left_right_at_x(rest.right() - panel);
 
-        area(ui, sidebar, "sidebar", |ui| self.sidebar(ui, &mut actions));
+        area(ui, sidebar, "sidebar", |ui| {
+            self.sidebar(ui, now, &mut actions)
+        });
         if self.now_playing {
             area(ui, page, "now playing", |ui| {
                 self.panel(ui, now, content, &mut actions);
@@ -190,7 +192,7 @@ impl Shell {
         actions
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn sidebar(&mut self, ui: &mut Ui, now: &NowPlaying, actions: &mut Vec<Action>) {
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha(50));
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -203,6 +205,14 @@ impl Shell {
             if widgets::sidebar_item(ui, page.icon(), page.title(), selected).clicked() {
                 self.now_playing = false;
                 actions.push(Action::Open(page));
+            }
+        }
+        // With a track it is in the player bar.
+        if !now.has_track {
+            ui.add_space(18.0);
+            let title = tr("Mini player");
+            if widgets::sidebar_item(ui, Icon::MiniPlayer, title, false).clicked() {
+                actions.push(Action::MiniPlayer(true));
             }
         }
     }

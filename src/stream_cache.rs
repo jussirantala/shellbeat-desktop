@@ -357,10 +357,13 @@ impl StreamCache {
         job
     }
 
-    /// Cancels the active job.
+    /// Cancels the active job and removes its file, which a decoder may still hold open when the process ends.
     pub fn shutdown(&self) {
         if let Some(active) = self.jobs().active.take() {
             active.file.cancel();
+        }
+        if let Some(directory) = &self.directory {
+            growing::clear_cache_directory(directory);
         }
     }
 
@@ -809,6 +812,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         cache.shutdown();
         assert!(cache.wait_for_jobs(Duration::from_secs(20)));
+        #[cfg(unix)] // Windows lists it until it is closed
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         drop((job, reader));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }

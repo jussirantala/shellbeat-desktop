@@ -34,7 +34,7 @@ const FOLDER_COVER_NAMES: [&str; 9] = [
 ];
 
 /// Online lookup by artist and album.
-type Fetch<'a> = dyn Fn(&str, &str) -> CoverLookup + 'a;
+pub(crate) type Fetch<'a> = dyn Fn(&str, &str) -> CoverLookup + 'a;
 
 /// Files of the library by source id (empty for local files) and path.
 ///
@@ -149,20 +149,7 @@ impl Covers {
     }
 
     /// Blocking. At most 512 pixels on the longer side; `online` allows the online lookup.
-    pub fn load(
-        &self,
-        request: &CoverRequest,
-        online: bool,
-        files: &dyn FileAccess,
-    ) -> Option<RgbImage> {
-        self.load_with(
-            request,
-            online.then_some(&online::fetch_online_cover),
-            files,
-        )
-    }
-
-    fn load_with(
+    pub(crate) fn load(
         &self,
         request: &CoverRequest,
         fetch: Option<&Fetch<'_>>,
@@ -359,7 +346,7 @@ pub(crate) mod tests {
 
         /// Size and first pixel of the cover.
         fn load(&self, request: &CoverRequest) -> Option<((u32, u32), [u8; 3])> {
-            let image = self.covers.load(request, false, &LocalFiles)?;
+            let image = self.covers.load(request, None, &LocalFiles)?;
             let near = |c: u8| if c > 240 { 255 } else { c / 20 * 20 };
             Some((image.dimensions(), image.get_pixel(0, 0).0.map(near)))
         }
@@ -444,9 +431,7 @@ pub(crate) mod tests {
                 calls.set(calls.get() + 1);
                 answer.clone()
             };
-            f.covers
-                .load_with(&request, Some(&fetch), &LocalFiles)
-                .is_some()
+            f.covers.load(&request, Some(&fetch), &LocalFiles).is_some()
         };
         for miss in [
             CoverLookup::NotFound,

@@ -310,6 +310,16 @@ fn browsing_downloads_and_playlists_follow_the_sources_that_are_on() {
         rig.library.download_track(main_id, first, &missing),
         Err("Choose a writable download folder.".into())
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir(&missing).unwrap();
+        fs::set_permissions(&missing, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(
+            rig.library.download_track(main_id, first, &missing),
+            Err("Choose a writable download folder.".into())
+        );
+    }
 
     // Switched off: hidden at once, without a scan.
     rig.library.set_source_enabled(main_id, false);
@@ -869,6 +879,7 @@ fn covers_share_one_session_and_the_latest_request_is_first() {
         Covers::new(&rig.dir.path().join("cache")),
         Files::new(rig.library.access.clone(), Arc::default()),
         false,
+        Box::new(|_, _| unreachable!()),
         Arc::default(),
         move |(request, _)| {
             let _ = started.send(request.album_key.clone());
@@ -896,6 +907,47 @@ fn covers_share_one_session_and_the_latest_request_is_first() {
         next()
     });
     assert_eq!(order, ["5", "7", "6"]);
+    pool.stop();
+}
+
+#[test]
+fn a_slow_online_lookup_does_not_hold_up_the_files() {
+    let rig = rig(Vec::new(), &[]);
+    let folder = rig.dir.path().join("album");
+    fs::create_dir(&folder).unwrap();
+    RgbImage::new(8, 8).save(folder.join("cover.png")).unwrap();
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let (started, covers) = mpsc::channel();
+    let pool = CoverPool::start(
+        Covers::new(&rig.dir.path().join("cache")),
+        Files::new(rig.library.access.clone(), Arc::default()),
+        true,
+        Box::new(move |_, _| {
+            let _ = wait.lock().unwrap().recv();
+            crate::online::CoverLookup::NotFound
+        }),
+        Arc::default(),
+        move |(request, image)| drop(started.send((request.album_key.clone(), image.is_some()))),
+    );
+    let request = |key: &str, members| {
+        pool.request(&Arc::new(CoverRequest {
+            album_key: key.into(),
+            members,
+            artist: "Artist".into(),
+            album: key.into(),
+        }));
+    };
+    for key in ["1", "2", "3", "4", "5"] {
+        request(key, Vec::new());
+    }
+    let song = folder.join("song.mp3").to_str().unwrap().replace('\\', "/");
+    request("local", vec![(String::new(), song)]);
+    assert_eq!(covers.recv_timeout(LONG).unwrap(), ("local".into(), true));
+    drop(go);
+    for _ in 0..5 {
+        assert!(!covers.recv_timeout(LONG).unwrap().1);
+    }
     pool.stop();
 }
 

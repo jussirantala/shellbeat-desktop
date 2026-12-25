@@ -942,7 +942,7 @@ fn encode_name(name: &[u8]) -> String {
 
 /// The bytes that a path stands for on the server. Only bytes above ASCII are ever escaped: anything else stays as it
 /// is, so that no quote can appear in a command that was quoted before.
-fn path_bytes(text: &str) -> Vec<u8> {
+pub(crate) fn path_bytes(text: &str) -> Vec<u8> {
     let mut parts = text.split(ESCAPE);
     let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
     for part in parts {

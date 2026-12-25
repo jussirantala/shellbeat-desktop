@@ -7,6 +7,7 @@ use rusqlite::{Connection, Result, TransactionBehavior, params};
 
 use crate::model::Track;
 
+/// Bump it when tag reading changes: the old rows stay visible, and the next scan reads their files again.
 const SCHEMA_VERSION: i64 = 1;
 
 /// Opens the shared library file. WAL lets a reader and the scan's writer work at the same time. Write transactions take
@@ -18,9 +19,20 @@ pub(crate) fn connect(path: &Path) -> Result<Connection> {
     let _ = connection.pragma_update(None, "journal_mode", "WAL");
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.set_transaction_behavior(TransactionBehavior::Immediate);
+    // Tags are stored as JSON, so a new `Track` field needs no migration.
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tracks (source TEXT NOT NULL, path TEXT NOT NULL, \
+         track TEXT NOT NULL, PRIMARY KEY (source, path))",
+    )?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version < SCHEMA_VERSION {
-        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "UPDATE tracks SET track = json_set(track, '$.has_audio_properties', json('false')) WHERE json_valid(track)",
+            [],
+        )?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.commit()?;
     }
     Ok(connection)
 }
@@ -32,11 +44,6 @@ pub struct Database {
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let connection = connect(path)?;
-        // Tags are stored as JSON, so a new `Track` field needs no migration.
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tracks (source TEXT NOT NULL, path TEXT NOT NULL, \
-             track TEXT NOT NULL, PRIMARY KEY (source, path))",
-        )?;
         Ok(Self { connection })
     }
 
@@ -113,6 +120,26 @@ mod tests {
             mtime: 1_700_000_000,
             ..Track::default()
         }
+    }
+
+    #[test]
+    fn an_older_tag_reader_makes_files_be_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("library.sqlite");
+        let mut database = Database::open(&file).unwrap();
+        let song = track("", "/a.mp3");
+        let tracks = [song.clone(), track("", "/broken.mp3")];
+        database.replace_source_tracks("", &tracks).unwrap();
+        let read = |file: &Path| Database::open(file).unwrap().load_tracks().unwrap();
+        assert!(read(&file).iter().all(|track| track.has_audio_properties));
+        let old =
+            "UPDATE tracks SET track = '{' WHERE path = '/broken.mp3'; PRAGMA user_version = 0";
+        database.connection.execute_batch(old).unwrap();
+        let expected = Track {
+            has_audio_properties: false,
+            ..song
+        };
+        assert_eq!(read(&file), [expected]);
     }
 
     fn paths(database: &Database) -> Vec<String> {

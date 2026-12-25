@@ -910,8 +910,7 @@ fn small_window_and_idle_mini_player() {
     rig.click("Clear queue");
     rig.wait_for_countdown();
 
-    rig.app.borrow_mut().open_mini(&rig.harness.ctx, WINDOW);
-    rig.steps();
+    rig.click("Mini player");
     assert!(rig.has("26 tracks · 1 sources"));
     rig.click("Shuffle all");
     assert_eq!(rig.queue().len(), 26);

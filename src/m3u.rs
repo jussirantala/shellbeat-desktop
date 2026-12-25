@@ -38,7 +38,7 @@ pub fn sftp_uri(host: &str, port: u16, path: &str) -> String {
     if !path.starts_with('/') {
         uri.push('/');
     }
-    for byte in path.bytes() {
+    for byte in crate::ssh::path_bytes(path) {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
             uri.push(char::from(byte));
         } else {
@@ -122,6 +122,10 @@ mod tests {
         assert_eq!(
             sftp_uri("host.example", 22, "/music/a b/ü#.mp3"),
             "sftp://host.example/music/a%20b/%C3%BC%23.mp3"
+        );
+        assert_eq!(
+            sftp_uri("host.example", 22, "/a\u{ffff}F6.mp3"),
+            "sftp://host.example/a%F6.mp3"
         );
         assert_eq!(
             sftp_uri("host.example", 2222, "rel/x.mp3"),

@@ -55,7 +55,7 @@ impl Library {
         if !self.can_download(source, path) {
             return error("This track is no longer available.");
         }
-        if !folder.is_dir() {
+        if !folder.is_dir() || tempfile::tempfile_in(folder).is_err() {
             return error("Choose a writable download folder.");
         }
         let shown = shown_path(source, path);

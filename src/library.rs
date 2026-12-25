@@ -246,6 +246,7 @@ impl Library {
             Covers::new(&config.cache_dir),
             Files::new(access.clone(), cancel.clone()),
             settings.online_covers,
+            Box::new(crate::online::fetch_online_cover),
             cancel,
             move |result| for_covers.send(Message::Cover(result)),
         );
