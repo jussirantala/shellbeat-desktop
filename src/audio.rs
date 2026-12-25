@@ -927,7 +927,10 @@ impl AudioBackend for AudioPlayer {
                 let result =
                     catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(BackendError::Media));
                 if let Err(error) = result {
-                    for_thread.fail(error);
+                    // A lost connection is worth another try, a bad file is not.
+                    let lost =
+                        matches!(&source, AudioSource::Stream { job, .. } if job.connection_lost());
+                    for_thread.fail(if lost { BackendError::Resource } else { error });
                 }
             });
         if spawned.is_err() {
@@ -1571,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_stream_fails() {
+    fn a_lost_stream_can_be_loaded_again_but_a_bad_one_cannot() {
         let dir = tempfile::tempdir().unwrap();
         let cache = StreamCache::new(dir.path());
         let mut fetch = Slow::new(wav(48_000, 2, 480_000, ramp));
@@ -1582,8 +1585,13 @@ mod tests {
         };
         let mut rig = Rig::new(STEREO);
         rig.player.load(source, 0, true);
-        rig.wait_for(BackendStatus::Failed(BackendError::Media));
+        rig.wait_for(BackendStatus::Failed(BackendError::Resource));
         assert_eq!(job.file.failure(), Some(Failure::Transfer));
+
+        let junk = Slow::new(vec![7; 100_000]);
+        rig.player
+            .load(stream(&cache, "b.wav", junk, None), 0, true);
+        rig.wait_for(BackendStatus::Failed(BackendError::Media));
     }
 
     #[test]

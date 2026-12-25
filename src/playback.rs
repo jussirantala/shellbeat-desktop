@@ -33,7 +33,7 @@ pub enum BackendStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendError {
-    /// The output device.
+    /// The output device or the connection to the server: loading again may help.
     Resource,
     /// The source cannot be decoded or read.
     Media,
@@ -1108,7 +1108,8 @@ impl<B: AudioBackend> Player<B> {
         }
     }
 
-    /// The output can disappear (a Bluetooth headset reconnects): reopen it at the same position, a few times at most.
+    /// The output (a Bluetooth headset reconnects) or the server can disappear: reopen at the same position, a few times
+    /// at most.
     fn reconnect_audio(&mut self, play: bool, lib: &mut Lib<B>) -> bool {
         if !self.loaded || self.audio_reconnects >= MAX_AUDIO_RECONNECTS {
             return false;

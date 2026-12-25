@@ -72,6 +72,15 @@ impl StreamJob {
         can_reuse(state, self.file.failure()) && (state != State::Failed || self.direct().is_some())
     }
 
+    /// The server could not be reached or the transfer broke, so the same request may work now.
+    pub fn connection_lost(&self) -> bool {
+        match self.file.failure() {
+            Some(Failure::Connect | Failure::Transfer) => true,
+            Some(Failure::TooLarge | Failure::Write) => self.direct().is_none(),
+            _ => false,
+        }
+    }
+
     fn reads_directly(&self) -> bool {
         let failure = self.file.failure();
         !self.file.is_cancelled() && matches!(failure, Some(Failure::TooLarge | Failure::Write))
