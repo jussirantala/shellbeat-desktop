@@ -96,6 +96,10 @@ const FINNISH: &[(&str, &str)] = &[
     ),
     ("%1 files could not be read", "%1 tiedostoa ei voitu lukea"),
     ("%1 kbps", "%1 kbps"),
+    (
+        "The settings could not be saved",
+        "Asetuksia ei voitu tallentaa",
+    ),
     ("%1 tracks · %2 sources", "%1 kappaletta · %2 lähdettä"),
     (
         "%1 · Original, already small",

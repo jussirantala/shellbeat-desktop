@@ -150,6 +150,15 @@ struct Connection {
     fingerprint: String,
 }
 
+/// Aborts a session from elsewhere without keeping it open.
+pub struct AbortHandle(watch::Sender<bool>);
+
+impl AbortHandle {
+    pub fn abort(&self) {
+        self.0.send_replace(true);
+    }
+}
+
 impl Connection {
     /// Runs a future on the calling thread until it is done or the connection is aborted.
     fn run<T>(&self, work: impl Future<Output = Result<T, SshError>>) -> Result<T, SshError> {
@@ -347,7 +356,11 @@ impl SshClient {
 
     /// Makes every running and later call on this session, its clones and its files fail at once.
     pub fn abort(&self) {
-        self.0.aborted.send_replace(true);
+        self.abort_handle().abort();
+    }
+
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle(self.0.aborted.clone())
     }
 
     /// Starts the SFTP subsystem. The other SFTP calls do this when needed.

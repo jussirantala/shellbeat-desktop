@@ -22,6 +22,7 @@ eframe = "0.38"
 egui_extras = { version = "0.38", features = ["image"] }
 fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+jiff = "1"
 keyring = "4"
 lofty = "0.26"
 regex = "1"

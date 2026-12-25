@@ -59,6 +59,8 @@ pub struct Settings {
     pub online_lyrics: bool,
     pub online_tabs: bool,
     pub language: Language,
+    /// 0 to 1.
+    pub volume: f32,
 }
 
 impl Default for Settings {
@@ -79,6 +81,7 @@ impl Default for Settings {
             online_lyrics: false,
             online_tabs: false,
             language: Language::System,
+            volume: 1.0,
         }
     }
 }
@@ -99,6 +102,7 @@ impl Settings {
         };
         settings.sources.retain(|s| is_valid_id(&s.id));
         settings.quality_preset = settings.quality_preset.min(4);
+        settings.volume = settings.volume.clamp(0.0, 1.0);
         Ok(settings)
     }
 
@@ -560,11 +564,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = new_id();
         let json = format!(
-            r#"{{"quality_preset":9,"sources":[{{"id":"{id}","host":"h"}},{{"id":"../x","host":"h"}}]}}"#
+            r#"{{"quality_preset":9,"volume":7,"sources":[{{"id":"{id}","host":"h"}},{{"id":"../x","host":"h"}}]}}"#
         );
         fs::write(settings_path(dir.path()), json).unwrap();
         let loaded = Settings::load(dir.path()).unwrap();
-        assert_eq!(loaded.quality_preset, 4);
+        assert_eq!((loaded.quality_preset, loaded.volume), (4, 1.0));
         assert_eq!(loaded.sources.len(), 1);
         assert!(loaded.is_source_enabled(&id) && loaded.sources[0].port == 22);
     }

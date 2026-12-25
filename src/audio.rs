@@ -927,7 +927,10 @@ impl AudioBackend for AudioPlayer {
                 let result =
                     catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(BackendError::Media));
                 if let Err(error) = result {
-                    for_thread.fail(error);
+                    // A lost connection is worth another try, a bad file is not.
+                    let lost =
+                        matches!(&source, AudioSource::Stream { job, .. } if job.connection_lost());
+                    for_thread.fail(if lost { BackendError::Resource } else { error });
                 }
             });
         if spawned.is_err() {
@@ -1008,7 +1011,7 @@ impl AudioBackend for AudioPlayer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::growing::Failure;
     use crate::stream_cache::{RemoteFetch, StreamCache, StreamRequest};
@@ -1114,7 +1117,12 @@ mod tests {
     }
 
     /// 16-bit WAV with one value per frame and channel.
-    fn wav(rate: u32, channels: u16, frames: u32, value: impl Fn(u32, u16) -> i16) -> Vec<u8> {
+    pub(crate) fn wav(
+        rate: u32,
+        channels: u16,
+        frames: u32,
+        value: impl Fn(u32, u16) -> i16,
+    ) -> Vec<u8> {
         let size = frames * u32::from(channels) * 2;
         let mut out = Vec::new();
         out.extend(b"RIFF");
@@ -1571,7 +1579,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_stream_fails() {
+    fn a_lost_stream_can_be_loaded_again_but_a_bad_one_cannot() {
         let dir = tempfile::tempdir().unwrap();
         let cache = StreamCache::new(dir.path());
         let mut fetch = Slow::new(wav(48_000, 2, 480_000, ramp));
@@ -1582,8 +1590,13 @@ mod tests {
         };
         let mut rig = Rig::new(STEREO);
         rig.player.load(source, 0, true);
-        rig.wait_for(BackendStatus::Failed(BackendError::Media));
+        rig.wait_for(BackendStatus::Failed(BackendError::Resource));
         assert_eq!(job.file.failure(), Some(Failure::Transfer));
+
+        let junk = Slow::new(vec![7; 100_000]);
+        rig.player
+            .load(stream(&cache, "b.wav", junk, None), 0, true);
+        rig.wait_for(BackendStatus::Failed(BackendError::Media));
     }
 
     #[test]

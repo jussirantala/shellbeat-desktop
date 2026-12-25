@@ -209,17 +209,17 @@ pub fn has_mp4_initialization(reader: &mut dyn ReadSeek) -> bool {
 }
 
 /// The file name without its folder. Remote paths always use '/'.
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     let is_separator = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     path.rsplit(is_separator).next().unwrap_or(path)
 }
 
-fn file_stem(path: &str) -> &str {
+pub(crate) fn file_stem(path: &str) -> &str {
     let name = file_name(path);
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
-fn suffix(path: &str) -> String {
+pub(crate) fn suffix(path: &str) -> String {
     file_name(path)
         .rsplit_once('.')
         .map_or_else(String::new, |(_, suffix)| suffix.to_ascii_lowercase())
