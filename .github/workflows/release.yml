@@ -42,7 +42,7 @@ jobs:
       - run: cargo fmt --check
         if: runner.os == 'macOS'
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
 
   macos:
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'

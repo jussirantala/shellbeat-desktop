@@ -387,7 +387,7 @@ fn folders_are_added_switched_and_removed() {
     let mut rig = rig(Settings::default());
     rig.expect("No servers yet. Choose Add SFTP server to add one.");
     rig.expect("No local folders yet.");
-    let root = rig.dir.path().canonicalize().unwrap();
+    let root = rig.dir.path().to_owned();
     let (music, more) = (root.join("music"), root.join("more"));
     album(&music, &["Paper Moons", "River Letters"]);
     album(&more, &["Kitchen Light"]);
@@ -399,7 +399,7 @@ fn folders_are_added_switched_and_removed() {
     rig.click("Add local folder");
     rig.settle();
     assert!(rig.asked.borrow().iter().all(|(request, _)| request.folder));
-    let name = music.to_str().unwrap().to_owned();
+    let name = crate::scan_local::canonical_path(&music).unwrap();
     rig.expect("Local · 2 tracks · 20");
     assert_eq!(rig.library().track_count(), 2);
 
@@ -998,7 +998,7 @@ fn picture(name: &str, size: Vec2, phone: bool, act: impl FnOnce(&mut Rig)) {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let music = dir.path().canonicalize().unwrap().join("Music");
+    let music = PathBuf::from(crate::scan_local::canonical_path(dir.path()).unwrap()).join("Music");
     album(&music, &["Paper Moons", "River Letters", "Kitchen Light"]);
     fs::write(music.join("Paper Moons.lrc"), LYRICS).unwrap();
     let words: Vec<_> = LYRICS.lines().map(|line| &line[10..]).collect();

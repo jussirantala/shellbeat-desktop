@@ -245,7 +245,7 @@ fn music_dir() -> TempDir {
     let dir = empty_dir();
     let music = dir.path().join("music");
     write_music(&music);
-    let music = music.canonicalize().unwrap();
+    let music = PathBuf::from(shellbeat::scan_local::canonical_path(&music).unwrap());
     let settings = Settings {
         folders: vec![music.display().to_string()],
         language: Language::English,
