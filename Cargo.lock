@@ -1812,6 +1812,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdk-aac-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24516d2611506d5cb1833555adc75f6baf9fe2706b9c13e6fc33a6b22c51ca83"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "fearless_simd"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4997,11 +5006,13 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "egui_system_font_provider",
+ "fdk-aac-sys",
  "fs4",
  "image",
  "jiff",
  "keyring",
  "lofty",
+ "opusic-sys",
  "pkcs8",
  "regex",
  "rfd",
@@ -5014,7 +5025,6 @@ dependencies = [
  "sha1",
  "souvlaki",
  "symphonia",
- "symphonia-adapter-libopus",
  "sys-locale",
  "tempfile",
  "tokio",
@@ -5377,17 +5387,6 @@ dependencies = [
  "symphonia-format-ogg",
  "symphonia-format-riff",
  "symphonia-metadata",
-]
-
-[[package]]
-name = "symphonia-adapter-libopus"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6febe6f88f9a9483db7e5b72a2dad916d8f8eb588d18905a39c861319fc7fa1"
-dependencies = [
- "log",
- "opusic-sys",
- "symphonia-core",
 ]
 
 [[package]]

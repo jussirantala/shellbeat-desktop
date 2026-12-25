@@ -59,7 +59,7 @@ pub fn run(
             let mut read = |_, buffer: &mut [u8]| file.read(buffer);
             save(destination, size.len(), &mut read, &mut report, cancel)
         }
-        Input::Remote(open) => match open(cancel) {
+        Input::Remote(mut open) => match open(cancel) {
             Ok(mut fetch) => {
                 let size = fetch.size();
                 let mut read = |at, buffer: &mut [u8]| fetch.read_at(at, buffer);
@@ -240,7 +240,7 @@ mod tests {
         }));
         let aborted = run(abort, &f.destination, &mut |_| {}, &cancel);
         assert_eq!(aborted, Outcome::Cancelled);
-        let open = Input::Remote(Box::new(|_| Ok(Box::new(Remote(bytes)))));
+        let open = Input::Remote(Box::new(move |_| Ok(Box::new(Remote(bytes.clone())))));
         let saved = run(open, &f.destination, &mut |_| {}, &AtomicBool::new(false));
         assert_eq!(saved, Outcome::Saved);
         assert!(fs::read(&f.destination).unwrap() == f.bytes);
