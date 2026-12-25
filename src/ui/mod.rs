@@ -1,7 +1,9 @@
 //! The egui application.
 
 pub mod background;
+pub mod context;
 pub mod icons;
+pub mod pages;
 pub mod shell;
 pub mod theme;
 pub mod widgets;
