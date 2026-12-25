@@ -367,7 +367,7 @@ pub fn ffprobe_check_command() -> String {
 
 /// Reads NUL-separated paths from stdin and prints one JSON object per line and file.
 fn ffprobe_scan_command() -> String {
-    const TAGS: &str = r"title,artist,album,album_artist,albumartist,album\ artist,track,date,musicbrainz_artistid,musicbrainz_albumartistid,musicbrainz_albumid,musicbrainz\ artist\ id,musicbrainz\ album\ artist\ id,musicbrainz\ album\ id";
+    const TAGS: &str = r"title,artist,author,copyright,album,album_artist,albumartist,album\ artist,track,date,musicbrainz_artistid,musicbrainz_albumartistid,musicbrainz_albumid,musicbrainz\ artist\ id,musicbrainz\ album\ artist\ id,musicbrainz\ album\ id";
     // ffprobe spreads its JSON over several lines; newlines inside values are escaped as \n, so deleting the raw ones
     // and ending with one gives exactly one line per file.
     format!(
@@ -433,10 +433,14 @@ fn parse_probe_line(line: &[u8]) -> Option<Track> {
         let name = path.rsplit('/').next().unwrap_or(path);
         title = name.rsplit_once('.').map_or(name, |(stem, _)| stem).into();
     }
-    let mut artist = read(&["artist"]);
+    // ffprobe's names for the AUTH and (c) chunks, which `read_track` takes too.
+    let is_aiff = tags::suffix(path).starts_with("aif");
+    let names = ["artist", "author"];
+    let mut artist = read(if is_aiff { &names } else { &names[..1] });
     if artist.is_empty() {
         artist.clone_from(&album_artist);
     }
+    let dates = ["date", "copyright"];
     let track = read(&["track"]);
     let track = track.split('/').next().unwrap_or_default().trim();
     let duration: f64 = format["duration"]
@@ -457,7 +461,7 @@ fn parse_probe_line(line: &[u8]) -> Option<Track> {
             .next()
             .unwrap_or_default(),
         number: track.parse().ok().filter(|n| *n < 10_000).unwrap_or(0),
-        year: tags::parse_tag_year(&read(&["date"])),
+        year: tags::parse_tag_year(&read(if is_aiff { &dates } else { &dates[..1] })),
         duration_secs: if duration > 0.0 && duration < 1e6 {
             duration.round() as u32
         } else {
@@ -465,7 +469,9 @@ fn parse_probe_line(line: &[u8]) -> Option<Track> {
         },
         bitrate: number(&format["bit_rate"]),
         sample_rate: number(&stream["sample_rate"]),
-        lossless: codec == "flac" || codec == "alac" || codec.starts_with("pcm_"),
+        lossless: codec == "flac"
+            || codec == "alac"
+            || (codec.starts_with("pcm_") && !codec.ends_with("law")),
         has_audio_properties: true,
         ..Default::default()
     })
@@ -516,6 +522,14 @@ mod tests {
         );
         assert_eq!((&*t.title, &*t.artist), ("Stream song", "Solo"));
         assert_eq!((&*t.album, &*t.album_artist), ("Mix", "Various Artists"));
+
+        // Only AIFF has its artist and year under these names.
+        for (name, artist, year) in [("a.aifc", "Author", 1988), ("a.mp3", "", 0)] {
+            let t = parse(&format!(
+                r#"{{"streams":[{{"codec_name":"pcm_mulaw"}}],"format":{{"filename":"/m/{name}","tags":{{"author":"Author","copyright":"1988 Label"}}}}}}"#
+            ));
+            assert_eq!((&*t.artist, t.year, t.lossless), (artist, year, false));
+        }
 
         for bad in [
             "",

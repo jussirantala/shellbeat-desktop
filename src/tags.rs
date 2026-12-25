@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 
+use data_encoding::BASE64_NOPAD;
 use flate2::read::ZlibDecoder;
 
 use crate::grouping::music_brainz_ids;
@@ -31,6 +32,8 @@ pub const FOLDER_COVER_NAMES: [&str; 9] = [
 const MAX_TAG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LYRICS_BYTES: u64 = 1024 * 1024;
 const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
+/// Of one chunk of a WAV or AIFF file, apart from its ID3 tag.
+const MAX_CHUNK_BYTES: u64 = 64 * 1024;
 /// The longest Ogg page is a little shorter.
 const OGG_TAIL_BYTES: u64 = 64 * 1024;
 const MAX_SECONDS: u64 = 1_000_000;
@@ -38,7 +41,7 @@ const MAX_SECONDS: u64 = 1_000_000;
 pub fn is_music_file_name(name: &str) -> bool {
     matches!(
         suffix(name).as_str(),
-        "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wav" | "alac"
+        "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wav" | "alac" | "aif" | "aiff" | "aifc"
     )
 }
 
@@ -70,7 +73,7 @@ pub fn read_track(reader: &mut dyn ReadSeek, path: &str) -> Track {
         "flac" => read_flac(reader, &mut track),
         extension @ ("mp3" | "aac") => read_mp3(reader, size, extension == "mp3", &mut track),
         "m4a" | "alac" => read_mp4(&mut Boxes::new(reader, size), 0, size, 0, &mut track),
-        "wav" => read_wav(reader, size, &mut track),
+        "wav" | "aif" | "aiff" | "aifc" => read_iff(reader, &mut track),
         "ogg" | "opus" => read_ogg(reader, size, &mut track),
         _ => None,
     };
@@ -115,21 +118,25 @@ pub fn read_local_track(path: &str) -> Track {
     track
 }
 
-/// Lyrics from ID3v2 USLT, a Vorbis comment of a FLAC file or the MP4 lyrics item.
+/// Lyrics from ID3v2 USLT (also inside WAV and AIFF), a Vorbis comment of a FLAC file or the MP4 lyrics item.
 pub fn embedded_lyrics(reader: &mut dyn ReadSeek, path: &str) -> Option<String> {
     let filled = |text: &str| (!text.trim().is_empty()).then(|| text.to_owned());
     match suffix(path).as_str() {
-        "mp3" => id3_frames(
-            reader,
-            |id| id == b"USLT",
-            MAX_LYRICS_BYTES,
-            |_, body, _| {
-                // The encoding, a language and a description come before the text.
-                let text = id3_text(*body.first()?, body.get(4..)?);
-                let text = text.split_once('\0').map_or(&*text, |(_, text)| text);
-                filled(text.trim_end_matches('\0'))
-            },
-        ),
+        "mp3" | "wav" | "aif" | "aiff" | "aifc" => {
+            let start = id3_start(reader);
+            id3_frames(
+                reader,
+                start,
+                |id| id == b"USLT",
+                MAX_LYRICS_BYTES,
+                |_, body, _| {
+                    // The encoding, a language and a description come before the text.
+                    let text = id3_text(*body.first()?, body.get(4..)?);
+                    let text = text.split_once('\0').map_or(&*text, |(_, text)| text);
+                    filled(text.trim_end_matches('\0'))
+                },
+            )
+        }
         "flac" => flac_blocks(
             reader,
             |kind| kind == FLAC_COMMENTS,
@@ -153,17 +160,22 @@ pub fn embedded_lyrics(reader: &mut dyn ReadSeek, path: &str) -> Option<String> 
 /// The encoded bytes of the first usable embedded cover picture.
 pub fn embedded_picture(reader: &mut dyn ReadSeek, path: &str) -> Option<Vec<u8>> {
     match suffix(path).as_str() {
-        "mp3" | "aac" => id3_frames(
-            reader,
-            |id| id == b"APIC",
-            MAX_PICTURE_BYTES,
-            |_, body, version| id3_picture(body, version).map(<[u8]>::to_vec),
-        ),
+        "mp3" | "aac" | "wav" | "aif" | "aiff" | "aifc" => {
+            let start = id3_start(reader);
+            id3_frames(
+                reader,
+                start,
+                |id| id == b"APIC",
+                MAX_PICTURE_BYTES,
+                |_, body, version| id3_picture(body, version).map(<[u8]>::to_vec),
+            )
+        }
         "flac" => flac_blocks(
             reader,
             |kind| kind == FLAC_PICTURE,
             |_, block| flac_picture(block).map(<[u8]>::to_vec),
         ),
+        "ogg" | "opus" => ogg_picture(reader),
         "m4a" | "alac" => mp4_item(reader, *b"covr", MAX_PICTURE_BYTES),
         _ => None,
     }
@@ -388,15 +400,23 @@ fn long_frame_id(id: &[u8]) -> [u8; 4] {
     }
 }
 
-/// Calls `visit` with the wanted ID3v2 frames and the major version until it returns a value; other frames are skipped
-/// by seeking. Encrypted frames are left out: the tag does not say how to decrypt them.
+/// Where the ID3v2 tag begins: in a chunk of a WAV or AIFF file, else at the start.
+fn id3_start(reader: &mut dyn ReadSeek) -> u64 {
+    let chunks = iff_chunks(reader).unwrap_or_default();
+    let tag = chunks.iter().find(|chunk| chunk.is_id3());
+    tag.map_or(0, |chunk| chunk.start)
+}
+
+/// Calls `visit` with the wanted frames of the ID3v2 tag at `start` and the major version until it returns a value;
+/// other frames are skipped by seeking. Encrypted frames are left out: the tag does not say how to decrypt them.
 fn id3_frames<T>(
     reader: &mut dyn ReadSeek,
+    start: u64,
     wanted: impl Fn(&[u8; 4]) -> bool,
     max_length: u64,
     mut visit: impl FnMut(&[u8; 4], &[u8], u8) -> Option<T>,
 ) -> Option<T> {
-    let header = read_bytes_at(reader, 0, 10)?;
+    let header = read_bytes_at(reader, start, 10)?;
     let (version, flags) = (header[3], header[5]);
     if !header.starts_with(b"ID3") || !(2..=4).contains(&version) {
         return None;
@@ -411,7 +431,7 @@ fn id3_frames<T>(
         let end = restored.get_ref().len() as u64;
         (&mut restored, 0, end)
     } else {
-        (reader, 10, length + 10)
+        (reader, start + 10, start + 10 + length)
     };
     let length_at = |bytes: &[u8], at| match version {
         4 => sync_safe(bytes, at),
@@ -558,14 +578,10 @@ fn id3_length(reader: &mut dyn ReadSeek) -> u64 {
         .map_or(0, |length| 10 + u64::from(length))
 }
 
-fn read_mp3(
-    reader: &mut dyn ReadSeek,
-    size: u64,
-    has_mpeg_header: bool,
-    track: &mut Track,
-) -> Option<()> {
+fn read_id3_tags(reader: &mut dyn ReadSeek, start: u64, track: &mut Track) {
     let _: Option<()> = id3_frames(
         reader,
+        start,
         |id| {
             matches!(
                 id,
@@ -578,6 +594,15 @@ fn read_mp3(
             None
         },
     );
+}
+
+fn read_mp3(
+    reader: &mut dyn ReadSeek,
+    size: u64,
+    has_mpeg_header: bool,
+    track: &mut Track,
+) -> Option<()> {
+    read_id3_tags(reader, 0, track);
     if has_mpeg_header {
         let tag_end = id3_length(reader);
         read_mpeg_properties(reader, tag_end, size, track);
@@ -772,30 +797,46 @@ fn read_flac(reader: &mut dyn ReadSeek, track: &mut Track) -> Option<()> {
         |kind, block| {
             if kind == FLAC_COMMENTS {
                 read_vorbis_comments(block, track);
-            } else if let Some(packed) = be64(block, 10) {
-                // 20 bits sample rate, 8 bits format, 36 bits sample count.
-                let rate = packed >> 44;
-                track.lossless = true;
-                track.sample_rate = rate as u32;
-                let samples = (packed & 0xf_ffff_ffff) + rate / 2;
-                let seconds = samples.checked_div(rate).unwrap_or(0);
-                if seconds < MAX_SECONDS {
-                    track.duration_secs = seconds as u32;
-                }
+            } else {
+                read_stream_info(block, track);
             }
             None
         },
     )
 }
 
-/// The first two packets of the first Opus or Vorbis stream and its serial number. A damaged second packet has what
-/// came before the damage.
-fn ogg_headers(reader: &mut dyn ReadSeek) -> Option<(u32, [Vec<u8>; 2])> {
-    let mut packets = [Vec::new(), Vec::new()];
-    let mut current = 0;
+fn read_stream_info(block: &[u8], track: &mut Track) {
+    let Some(packed) = be64(block, 10) else {
+        return;
+    };
+    // 20 bits sample rate, 8 bits format, 36 bits sample count.
+    let rate = packed >> 44;
+    track.lossless = true;
+    track.sample_rate = rate as u32;
+    let samples = (packed & 0xf_ffff_ffff) + rate / 2;
+    let seconds = samples.checked_div(rate).unwrap_or(0);
+    if seconds < MAX_SECONDS {
+        track.duration_secs = seconds as u32;
+    }
+}
+
+/// Before the "fLaC" mark of the first packet of an Ogg FLAC stream: this, the version and the number of headers.
+const OGG_FLAC: &[u8] = b"\x7fFLAC";
+/// Where the stream info begins in that packet.
+const OGG_FLAC_INFO: usize = 17;
+
+/// The first packets of the first Opus, Vorbis or FLAC stream until they are `enough`, and its serial number. When the
+/// file is damaged or `max_bytes` is reached, the last packet has what came before.
+fn ogg_headers(
+    reader: &mut dyn ReadSeek,
+    max_bytes: u64,
+    enough: impl Fn(&[Vec<u8>]) -> bool,
+) -> Option<(u32, Vec<Vec<u8>>)> {
+    let mut packets = Vec::new();
+    let mut packet = Vec::new();
     let mut stream = None;
     let mut pos = 0;
-    while pos < MAX_TAG_BYTES
+    while pos < max_bytes
         && let Some(header) = read_bytes_at(reader, pos, 27)
         && header.starts_with(b"OggS")
         && let Some(lacing) = read_bytes(reader, u64::from(header[26]))
@@ -804,7 +845,8 @@ fn ogg_headers(reader: &mut dyn ReadSeek) -> Option<(u32, [Vec<u8>; 2])> {
         let body = read_up_to(reader, length)?;
         pos += 27 + lacing.len() as u64 + length;
         let serial = le32(&header, 14)?;
-        if stream.is_none() && (body.starts_with(b"OpusHead") || body.starts_with(b"\x01vorbis")) {
+        let known = [b"OpusHead", &b"\x01vorbis"[..], OGG_FLAC];
+        if stream.is_none() && known.iter().any(|mark| body.starts_with(mark)) {
             stream = Some(serial);
         }
         if stream != Some(serial) {
@@ -813,33 +855,91 @@ fn ogg_headers(reader: &mut dyn ReadSeek) -> Option<(u32, [Vec<u8>; 2])> {
         let mut rest = &body[..];
         for n in lacing {
             let (part, after) = rest.split_at(rest.len().min(n.into()));
-            packets[current].extend_from_slice(part);
+            packet.extend_from_slice(part);
             rest = after;
             if n < 255 {
-                current += 1;
-                if current == packets.len() {
+                packets.push(std::mem::take(&mut packet));
+                if enough(&packets) {
                     return Some((serial, packets));
                 }
             }
         }
     }
+    packets.push(packet);
     Some((stream?, packets))
 }
 
+/// The comments in the second packet of a stream; what comes before them depends on the codec.
+fn ogg_comments<'a>(head: &[u8], packet: &'a [u8]) -> &'a [u8] {
+    let comments = if head.starts_with(b"OpusHead") {
+        packet.strip_prefix(b"OpusTags")
+    } else if head.starts_with(OGG_FLAC) {
+        let is_comments = packet
+            .first()
+            .is_some_and(|kind| kind & 0x7f == FLAC_COMMENTS);
+        packet.get(4..).filter(|_| is_comments)
+    } else {
+        packet.strip_prefix(b"\x03vorbis")
+    };
+    comments.unwrap_or_default()
+}
+
+/// From a picture block of Ogg FLAC, a METADATA_BLOCK_PICTURE comment or the older COVERART comment.
+fn ogg_picture(reader: &mut dyn ReadSeek) -> Option<Vec<u8>> {
+    let is_flac = |head: &[u8]| head.starts_with(OGG_FLAC);
+    // The comments hold the picture in Base64.
+    let max_bytes = MAX_TAG_BYTES + MAX_PICTURE_BYTES / 3 * 4;
+    let (_, packets) = ogg_headers(reader, max_bytes, |packets| match packets {
+        [head, .., last] if is_flac(head) => {
+            let is_last_block = last.first().is_none_or(|kind| kind & 0x80 != 0);
+            is_last_block || packets.len() >= 4096
+        }
+        _ => packets.len() == 2,
+    })?;
+    let (head, rest) = packets.split_first()?;
+    let mut blocks = rest.iter().filter(|block| {
+        is_flac(head)
+            && block
+                .first()
+                .is_some_and(|kind| kind & 0x7f == FLAC_PICTURE)
+    });
+    if let Some(data) = blocks.find_map(|block| flac_picture(block.get(4..)?)) {
+        return Some(data.to_vec());
+    }
+    let comments = vorbis_comments(ogg_comments(head, rest.first()?));
+    let decoded = |wanted: &'static str| {
+        let values = comments.iter().filter(move |(key, _)| key == wanted);
+        values.filter_map(|(_, value)| {
+            let digits = value.trim().trim_end_matches('=');
+            BASE64_NOPAD.decode(digits.as_bytes()).ok()
+        })
+    };
+    decoded("METADATA_BLOCK_PICTURE")
+        .find_map(|block| flac_picture(&block).map(<[u8]>::to_vec))
+        .or_else(|| {
+            decoded("COVERART")
+                .find(|data| !data.is_empty() && data.len() as u64 <= MAX_PICTURE_BYTES)
+        })
+}
+
 fn read_ogg(reader: &mut dyn ReadSeek, size: u64, track: &mut Track) -> Option<()> {
-    let (serial, [head, comments]) = ogg_headers(reader)?;
-    let (pre_skip, signature) = if head.starts_with(b"OpusHead") {
+    let (serial, packets) = ogg_headers(reader, MAX_TAG_BYTES, |packets| packets.len() == 2)?;
+    let head = packets.first()?;
+    let mut pre_skip = 0;
+    if head.starts_with(b"OpusHead") {
         // Opus always decodes at 48 kHz; the header only names the rate of the original.
         track.sample_rate = 48_000;
-        let skip = head
+        pre_skip = head
             .get(10..12)
-            .map_or(0, |skip| u16::from_le_bytes([skip[0], skip[1]]));
-        (u64::from(skip), &b"OpusTags"[..])
+            .map_or(0, |skip| u64::from(u16::from_le_bytes([skip[0], skip[1]])));
+    } else if head.starts_with(OGG_FLAC) {
+        read_stream_info(head.get(OGG_FLAC_INFO..)?, track);
     } else {
-        track.sample_rate = le32(&head, 12).unwrap_or(0);
-        (0, &b"\x03vorbis"[..])
-    };
-    read_vorbis_comments(comments.strip_prefix(signature).unwrap_or_default(), track);
+        track.sample_rate = le32(head, 12).unwrap_or(0);
+    }
+    if let Some(packet) = packets.get(1) {
+        read_vorbis_comments(ogg_comments(head, packet), track);
+    }
 
     // The last page of the stream tells the number of samples.
     let tail_length = size.min(OGG_TAIL_BYTES);
@@ -857,33 +957,120 @@ fn read_ogg(reader: &mut dyn ReadSeek, size: u64, track: &mut Track) -> Option<(
     Some(())
 }
 
-fn read_wav(reader: &mut dyn ReadSeek, size: u64, track: &mut Track) -> Option<()> {
+struct IffChunk {
+    id: [u8; 4],
+    /// Where the payload starts.
+    start: u64,
+    length: u64,
+}
+
+impl IffChunk {
+    fn is_id3(&self) -> bool {
+        self.id.eq_ignore_ascii_case(b"id3 ")
+    }
+}
+
+/// The chunks of a WAV or AIFF file; `None` for other files. One that is cut off ends with the file.
+fn iff_chunks(reader: &mut dyn ReadSeek) -> Option<Vec<IffChunk>> {
+    let size = stream_size(reader)?;
     let header = read_bytes_at(reader, 0, 12)?;
-    if !header.starts_with(b"RIFF") || &header[8..] != b"WAVE" {
-        return None;
+    let length_at = match (&header[..4], &header[8..]) {
+        (b"RIFF", b"WAVE") => le32,
+        (b"FORM", b"AIFF" | b"AIFC") => be32,
+        _ => return None,
+    };
+    let mut chunks = Vec::new();
+    let mut pos = 12;
+    while chunks.len() < 64
+        && let Some(head) = read_bytes_at(reader, pos, 8)
+    {
+        let start = pos + 8;
+        let length = u64::from(length_at(&head, 4)?);
+        chunks.push(IffChunk {
+            id: [head[0], head[1], head[2], head[3]],
+            start,
+            length: length.min(size.saturating_sub(start)),
+        });
+        pos = start + length + (length & 1);
+    }
+    Some(chunks)
+}
+
+/// The ID3 tag counts before the text chunks of the format itself.
+fn read_iff(reader: &mut dyn ReadSeek, track: &mut Track) -> Option<()> {
+    let chunks = iff_chunks(reader)?;
+    if let Some(tag) = chunks.iter().find(|chunk| chunk.is_id3()) {
+        read_id3_tags(reader, tag.start, track);
     }
     let mut bytes_per_second = 0;
-    let mut pos = 12;
-    for _ in 0..64 {
-        let info = read_bytes_at(reader, pos, 8)?;
-        let length = le32(&info, 4)?;
-        pos += 8;
-        if u64::from(length) > size.checked_sub(pos)? {
-            return None;
+    for chunk in &chunks {
+        if &chunk.id == b"data" && bytes_per_second > 0 && track.duration_secs == 0 {
+            track.duration_secs = (chunk.length as f64 / f64::from(bytes_per_second) + 0.5) as u32;
         }
-        if info.starts_with(b"fmt ") && length >= 16 {
-            let format = read_bytes(reader, 16)?;
-            // PCM, IEEE float and the extensible format.
-            track.lossless = matches!(format[0], 1 | 3 | 0xfe);
-            track.sample_rate = le32(&format, 4)?;
-            bytes_per_second = le32(&format, 8)?;
-        } else if info.starts_with(b"data") && bytes_per_second > 0 {
-            track.duration_secs = (f64::from(length) / f64::from(bytes_per_second) + 0.5) as u32;
-            return Some(());
+        if !matches!(
+            &chunk.id,
+            b"fmt " | b"LIST" | b"COMM" | b"NAME" | b"AUTH" | b"(c) "
+        ) {
+            continue;
         }
-        pos += u64::from(length) + u64::from(length & 1);
+        let body = read_bytes_at(reader, chunk.start, chunk.length.min(MAX_CHUNK_BYTES))?;
+        match &chunk.id {
+            b"fmt " if body.len() >= 16 => {
+                // PCM, IEEE float and the extensible format.
+                track.lossless = matches!(body[0], 1 | 3 | 0xfe);
+                track.sample_rate = le32(&body, 4)?;
+                bytes_per_second = le32(&body, 8)?;
+            }
+            b"LIST" => read_riff_info(&body, track),
+            b"COMM" => {
+                read_aiff_properties(&body, track);
+            }
+            b"NAME" => set_if_empty(&mut track.title, clean(&utf8_text(&body))),
+            b"AUTH" => set_if_empty(&mut track.artist, clean(&utf8_text(&body))),
+            // "1988 Apple Computer, Inc."
+            b"(c) " if track.year == 0 => track.year = parse_tag_year(&utf8_text(&body)),
+            _ => {}
+        }
     }
-    None
+    Some(())
+}
+
+fn read_riff_info(list: &[u8], track: &mut Track) {
+    let mut rest = list.strip_prefix(b"INFO").unwrap_or_default();
+    while let Some(length) = le32(rest, 4) {
+        let end = rest.len().min(8 + length as usize);
+        let text = utf8_text(&rest[8..end]);
+        let text = clean(&text);
+        match &rest[..4] {
+            b"INAM" => set_if_empty(&mut track.title, text),
+            b"IART" => set_if_empty(&mut track.artist, text),
+            b"IPRD" => set_if_empty(&mut track.album, text),
+            b"ICRD" if track.year == 0 => track.year = parse_tag_year(text),
+            b"IPRT" | b"ITRK" if track.number == 0 => track.number = parse_track_number(text),
+            _ => {}
+        }
+        rest = rest.get(end + (length & 1) as usize..).unwrap_or_default();
+    }
+}
+
+fn read_aiff_properties(common: &[u8], track: &mut Track) -> Option<()> {
+    let frames = be32(common, 2)?;
+    // An 80-bit float: 15 bits exponent and 64 bits mantissa after the sample size.
+    let exponent = (be32(common, 6)? & 0x7fff) as i32;
+    let rate = (be64(common, 10)? as f64 * 2f64.powi(exponent - 16383 - 63)).round();
+    track.sample_rate = rate as u32;
+    // Only AIFC names a compression.
+    track.lossless = common.get(18..22).is_none_or(|kind| {
+        matches!(
+            &kind.to_ascii_lowercase()[..],
+            b"none" | b"sowt" | b"twos" | b"raw " | b"in24" | b"in32" | b"23ni" | b"fl32" | b"fl64"
+        )
+    });
+    let seconds = f64::from(frames) / rate + 0.5;
+    if seconds < MAX_SECONDS as f64 {
+        track.duration_secs = seconds as u32;
+    }
+    Some(())
 }
 
 struct Mp4Box {
