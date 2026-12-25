@@ -26,8 +26,6 @@ const BUFFER_MS: usize = 500;
 const PRIME_MS: usize = 100;
 /// How often the decoder looks for room in the buffer; the sound card's callback never wakes it.
 const REFILL: Duration = Duration::from_millis(20);
-/// Has to accompany every copy of the program.
-pub const FDK_AAC_LICENSE: &str = include_str!("../licenses/FDK-AAC.txt");
 
 #[derive(Clone)]
 pub enum AudioSource {

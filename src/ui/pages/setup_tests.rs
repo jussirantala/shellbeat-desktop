@@ -604,7 +604,7 @@ fn a_server_is_tested_trusted_edited_and_removed() {
     test(&mut rig);
     rig.expect("Import a private key file");
     rig.click("Import private key…");
-    rig.expect("Key import failed: The file is not a PEM or OpenSSH private key");
+    rig.expect("Key import failed: The file is not a PEM, OpenSSH or PuTTY key");
     rig.click("Import private key…");
     rig.expect("Key imported into private storage.");
     assert!(

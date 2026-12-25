@@ -47,6 +47,24 @@ pub fn tr_args(text: &str, args: &[&str]) -> String {
     fill(tr(text), args)
 }
 
+/// A whole number with its thousands separated, such as "1,411".
+pub fn number(n: u32) -> String {
+    let separator = if USE_FINNISH.load(Ordering::Relaxed) {
+        '\u{a0}'
+    } else {
+        ','
+    };
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(separator);
+        }
+        text.push(digit);
+    }
+    text
+}
+
 /// A counted text such as `tr_n("%n track(s)", 3)`.
 pub fn tr_n(text: &str, n: usize) -> String {
     translate_n(USE_FINNISH.load(Ordering::Relaxed), text, n)
@@ -332,6 +350,7 @@ const FINNISH: &[(&str, &str)] = &[
     ),
     ("Menu of %1", "Valikko: %1"),
     ("Mini player", "Minisoitin"),
+    ("More actions", "Lisää toimintoja"),
     ("Move down", "Siirrä alas"),
     ("Move up", "Siirrä ylös"),
     ("Music", "Musiikki"),
@@ -411,6 +430,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Play all", "Toista kaikki"),
     ("Play next", "Toista seuraavaksi"),
     ("Play original", "Toista alkuperäinen"),
+    ("Play playlist", "Toista soittolista"),
     (
         "Play the original file instead? It uses more data. Shellbeat will not ask again for this server until it is restarted.",
         "Toistetaanko alkuperäinen tiedosto? Se kuluttaa enemmän dataa. Shellbeat ei kysy tätä uudelleen tästä palvelimesta ennen kuin sovellus käynnistetään uudelleen.",
@@ -489,6 +509,7 @@ const FINNISH: &[(&str, &str)] = &[
         "Palvelinskannaus: %1/%2 tiedostoa",
     ),
     ("Settings", "Asetukset"),
+    ("Show as a grid", "Näytä ruudukkona"),
     ("Show cover", "Näytä kansikuva"),
     ("Show lyrics", "Näytä sanat"),
     ("Show queue", "Näytä jono"),
@@ -499,6 +520,7 @@ const FINNISH: &[(&str, &str)] = &[
     ("Shuffle", "Sekoita"),
     ("Shuffle album", "Sekoita albumi"),
     ("Shuffle all", "Sekoita kaikki"),
+    ("Shuffle playlist", "Sekoita soittolista"),
     ("Sign in with", "Kirjautumistapa"),
     ("Source: %1", "Lähde: %1"),
     ("Sources", "Lähteet"),
@@ -544,6 +566,10 @@ const FINNISH: &[(&str, &str)] = &[
     (
         "The file is too large to be a private key",
         "Tiedosto on liian suuri yksityiseksi avaimeksi",
+    ),
+    (
+        "The playlist could not be saved",
+        "Soittolistaa ei voitu tallentaa",
     ),
     (
         "The port must be between 1 and 65535",
@@ -749,6 +775,9 @@ mod tests {
         assert_eq!(translate_n(false, "%n track(s)", 0), "0 tracks");
         assert_eq!(translate_n(true, "%n track(s)", 1), "1 kappale");
         assert_eq!(translate_n(true, "%n track(s)", 12), "12 kappaletta");
+        assert_eq!(number(0), "0");
+        assert_eq!(number(191), "191");
+        assert_eq!(number(1_411_000), "1,411,000");
     }
 
     #[test]

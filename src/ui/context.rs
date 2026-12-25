@@ -50,7 +50,7 @@ pub struct CoverTextures {
     frame: u64,
 }
 
-/// shortcut: a fixed number of covers, about 250 MB at 512 px; count bytes if covers grow.
+/// About 250 MB at 512 px. Covers in view are kept beyond this, or they would be loaded again and again.
 const MAX_COVERS: usize = 240;
 
 impl CoverTextures {
@@ -86,6 +86,7 @@ impl CoverTextures {
                 .iter()
                 .filter(|(_, texture)| texture.is_some())
                 .map(|(key, _)| (self.used.get(key).copied().unwrap_or(0), key.clone()))
+                .filter(|(used, _)| used + 1 < self.frame)
                 .collect();
             ages.sort();
             for (_, key) in ages.into_iter().take(loaded - MAX_COVERS) {

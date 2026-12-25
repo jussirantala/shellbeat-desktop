@@ -31,7 +31,6 @@ Made by tools/third-party-notices.py; do not edit.
 - aws-lc-rs 1.20.0: ISC AND (Apache-2.0 OR ISC), https://github.com/aws/aws-lc-rs
 - aws-lc-sys 0.48.0: ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), https://github.com/aws/aws-lc-rs
 - base16ct 1.0.0: Apache-2.0 OR MIT, https://github.com/RustCrypto/formats
-- base64 0.22.1: MIT OR Apache-2.0, https://github.com/marshallpierce/rust-base64
 - base64 0.23.1: MIT OR Apache-2.0, https://github.com/marshallpierce/rust-base64
 - base64ct 1.8.3: Apache-2.0 OR MIT, https://github.com/RustCrypto/formats
 - bcrypt-pbkdf 0.11.0: MIT OR Apache-2.0, https://github.com/RustCrypto/password-hashes
@@ -40,7 +39,6 @@ Made by tools/third-party-notices.py; do not edit.
 - bitflags 1.3.2: MIT/Apache-2.0, https://github.com/bitflags/bitflags
 - bitflags 2.13.2: MIT OR Apache-2.0, https://github.com/bitflags/bitflags
 - blake2 0.11.0: MIT OR Apache-2.0, https://github.com/RustCrypto/hashes
-- block 0.1.6: MIT, http://github.com/SSheldon/rust-block
 - block-buffer 0.12.3: MIT OR Apache-2.0, https://github.com/RustCrypto/utils
 - block-padding 0.4.2: MIT OR Apache-2.0, https://github.com/RustCrypto/utils
 - block2 0.5.1: MIT, https://github.com/madsmtm/objc2
@@ -66,9 +64,7 @@ Made by tools/third-party-notices.py; do not edit.
 - core-foundation 0.9.4: MIT OR Apache-2.0, https://github.com/servo/core-foundation-rs
 - core-foundation-sys 0.8.7: MIT OR Apache-2.0, https://github.com/servo/core-foundation-rs
 - core-graphics 0.23.2: MIT OR Apache-2.0, https://github.com/servo/core-foundation-rs
-- core-graphics 0.25.0: MIT OR Apache-2.0, https://github.com/servo/core-foundation-rs
 - core-graphics-types 0.1.3: MIT OR Apache-2.0, https://github.com/servo/core-foundation-rs
-- core-graphics-types 0.2.0: MIT OR Apache-2.0, https://github.com/servo/core-foundation-rs
 - coreaudio-rs 0.14.2: MIT/Apache-2.0, https://github.com/RustAudio/coreaudio-rs.git
 - cpal 0.18.2: Apache-2.0, https://github.com/RustAudio/cpal
 - cpubits 0.1.1: MIT OR Apache-2.0, https://github.com/RustCrypto/utils
@@ -125,6 +121,7 @@ Made by tools/third-party-notices.py; do not edit.
 - fastrand 2.5.0: Apache-2.0 OR MIT, https://github.com/smol-rs/fastrand
 - fax 0.2.7: MIT, https://github.com/pdf-rs/fax
 - fdeflate 0.3.7: MIT OR Apache-2.0, https://github.com/image-rs/fdeflate
+- fdk-aac-sys 0.5.0: MIT, https://github.com/haileys/fdk-aac-rs
 - fearless_simd 1.4.0: Apache-2.0 OR MIT, https://github.com/linebender/fearless_simd
 - fearless_simd_macros 0.1.0: Apache-2.0 OR MIT, https://github.com/linebender/fearless_simd
 - ff 0.14.0: MIT/Apache-2.0, https://github.com/zkcrypto/ff
@@ -181,6 +178,7 @@ Made by tools/third-party-notices.py; do not edit.
 - icu_provider 2.4.0: Unicode-3.0, https://github.com/unicode-org/icu4x
 - idna 1.1.0: MIT OR Apache-2.0, https://github.com/servo/rust-url/
 - idna_adapter 1.2.2: Apache-2.0 OR MIT, https://github.com/hsivonen/idna_adapter
+- if-addrs 0.16.0: MIT OR BSD-3-Clause, https://github.com/messense/if-addrs
 - image 0.25.10: MIT OR Apache-2.0, https://github.com/image-rs/image
 - image-webp 0.2.5: MIT OR Apache-2.0, https://github.com/image-rs/image-webp
 - indexmap 2.15.0: Apache-2.0 OR MIT, https://github.com/indexmap-rs/indexmap
@@ -206,11 +204,8 @@ Made by tools/third-party-notices.py; do not edit.
 - litemap 0.8.3: Unicode-3.0, https://github.com/unicode-org/icu4x
 - litrs 1.1.0: MIT OR Apache-2.0, https://github.com/LukasKalbertodt/litrs
 - lock_api 0.4.14: MIT OR Apache-2.0, https://github.com/Amanieu/parking_lot
-- lofty 0.26.0: MIT OR Apache-2.0, https://github.com/Serial-ATA/lofty-rs
-- lofty_attr 0.14.0: MIT OR Apache-2.0, https://github.com/Serial-ATA/lofty-rs
 - log 0.4.35: MIT OR Apache-2.0, https://github.com/rust-lang/log
 - mach2 0.6.0: BSD-2-Clause OR MIT OR Apache-2.0, https://github.com/JohnTitor/mach2
-- malloc_buf 0.0.6: MIT, https://github.com/SSheldon/malloc_buf
 - md5 0.8.1: Apache-2.0 OR MIT, https://github.com/stainless-steel/md5
 - memchr 2.8.4: Unlicense OR MIT, https://github.com/BurntSushi/memchr
 - memmap2 0.9.12: MIT OR Apache-2.0, https://github.com/RazrFalcon/memmap2-rs
@@ -228,13 +223,13 @@ Made by tools/third-party-notices.py; do not edit.
 - num-complex 0.4.6: MIT OR Apache-2.0, https://github.com/rust-num/num-complex
 - num-integer 0.1.47: MIT OR Apache-2.0, https://github.com/rust-num/num-integer
 - num-traits 0.2.19: MIT OR Apache-2.0, https://github.com/rust-num/num-traits
-- objc 0.2.7: MIT, http://github.com/SSheldon/rust-objc
 - objc-sys 0.3.5: MIT, https://github.com/madsmtm/objc2
 - objc2 0.5.3: MIT, https://github.com/madsmtm/objc2
 - objc2 0.6.5: MIT, https://github.com/madsmtm/objc2
 - objc2-app-kit 0.2.2: MIT, https://github.com/madsmtm/objc2
 - objc2-app-kit 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
 - objc2-audio-toolbox 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
+- objc2-av-foundation 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
 - objc2-core-audio 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
 - objc2-core-audio-types 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
 - objc2-core-data 0.2.2: MIT, https://github.com/madsmtm/objc2
@@ -246,12 +241,12 @@ Made by tools/third-party-notices.py; do not edit.
 - objc2-foundation 0.2.2: MIT, https://github.com/madsmtm/objc2
 - objc2-foundation 0.3.2: MIT, https://github.com/madsmtm/objc2
 - objc2-io-surface 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
+- objc2-media-player 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
 - objc2-metal 0.2.2: MIT, https://github.com/madsmtm/objc2
 - objc2-metal 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
 - objc2-quartz-core 0.2.2: MIT, https://github.com/madsmtm/objc2
 - objc2-quartz-core 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
 - objc2-uniform-type-identifiers 0.3.2: Zlib OR Apache-2.0 OR MIT, https://github.com/madsmtm/objc2
-- ogg_pager 0.8.0: MIT OR Apache-2.0, https://github.com/Serial-ATA/lofty-rs
 - once_cell 1.21.4: MIT OR Apache-2.0, https://github.com/matklad/once_cell
 - option-ext 0.2.0: MPL-2.0, https://github.com/soc/option-ext.git
 - opusic-sys 0.7.9: BSD-3-Clause, https://github.com/DoumanAsh/opusic-sys
@@ -264,7 +259,6 @@ Made by tools/third-party-notices.py; do not edit.
 - parking_lot_core 0.9.12: MIT OR Apache-2.0, https://github.com/Amanieu/parking_lot
 - parlance 0.1.1: Apache-2.0 OR MIT, https://github.com/linebender/parley
 - password-hash 0.6.1: MIT OR Apache-2.0, https://github.com/RustCrypto/traits
-- paste 1.0.15: MIT OR Apache-2.0, https://github.com/dtolnay/paste
 - pbkdf2 0.13.0: MIT OR Apache-2.0, https://github.com/RustCrypto/password-hashes
 - pem-rfc7468 1.0.0: Apache-2.0 OR MIT, https://github.com/RustCrypto/formats
 - peniko 0.6.1: Apache-2.0 OR MIT, https://github.com/linebender/peniko
@@ -343,7 +337,6 @@ Made by tools/third-party-notices.py; do not edit.
 - smallvec 1.16.7: MIT OR Apache-2.0, https://github.com/smallvec/smallvec
 - smol_str 0.2.2: MIT OR Apache-2.0, https://github.com/rust-analyzer/smol_str
 - socket2 0.6.7: MIT OR Apache-2.0, https://github.com/rust-lang/socket2
-- souvlaki 0.9.3: MIT, https://github.com/Sinono3/souvlaki
 - spirv 0.4.0+sdk-1.4.341.0: Apache-2.0, https://github.com/gfx-rs/rspirv
 - spki 0.8.1: Apache-2.0 OR MIT, https://github.com/RustCrypto/formats
 - sponge-cursor 0.1.0: MIT OR Apache-2.0, https://github.com/RustCrypto/utils
@@ -356,7 +349,6 @@ Made by tools/third-party-notices.py; do not edit.
 - strength_reduce 0.2.4: MIT OR Apache-2.0, http://github.com/ejmahler/strength_reduce
 - subtle 2.6.1: BSD-3-Clause, https://github.com/dalek-cryptography/subtle
 - symphonia 0.6.1: MPL-2.0, https://github.com/pdeljanov/Symphonia
-- symphonia-adapter-libopus 0.3.0: MIT OR Apache-2.0, https://github.com/aschey/symphonia-adapters
 - symphonia-bundle-flac 0.6.1: MPL-2.0, https://github.com/pdeljanov/Symphonia
 - symphonia-bundle-mp3 0.6.1: MPL-2.0, https://github.com/pdeljanov/Symphonia
 - symphonia-codec-aac 0.6.1: MPL-2.0, https://github.com/pdeljanov/Symphonia
@@ -471,7 +463,6 @@ Their licence is the one named here; its text stands below with the packages tha
 - accesskit_macos 0.27.3: MIT OR Apache-2.0, The AccessKit contributors
 - accesskit_windows 0.35.3: MIT OR Apache-2.0, The AccessKit contributors
 - accesskit_winit 0.34.3: Apache-2.0, The AccessKit contributors
-- block 0.1.6: MIT, Steven Sheldon
 - block2 0.5.1: MIT, Steven Sheldon, Mads Marquart
 - block2 0.6.2: MIT, Mads Marquart
 - clipboard-win 5.5.1: BSL-1.0, Douman
@@ -488,15 +479,13 @@ Their licence is the one named here; its text stands below with the packages tha
 - egui_system_font_provider 0.38.1: MIT OR Apache-2.0, Emil Ernerfeldt
 - emath 0.38.1: MIT OR Apache-2.0, Emil Ernerfeldt
 - epaint 0.38.1: MIT OR Apache-2.0, Emil Ernerfeldt
-- lofty 0.26.0: MIT OR Apache-2.0, Serial
-- lofty_attr 0.14.0: MIT OR Apache-2.0, Serial
-- malloc_buf 0.0.6: MIT, Steven Sheldon
 - objc-sys 0.3.5: MIT, Mads Marquart
 - objc2 0.5.3: MIT, Steven Sheldon, Mads Marquart
 - objc2 0.6.5: MIT, Mads Marquart
 - objc2-app-kit 0.2.2: MIT
 - objc2-app-kit 0.3.2: Zlib OR Apache-2.0 OR MIT
 - objc2-audio-toolbox 0.3.2: Zlib OR Apache-2.0 OR MIT
+- objc2-av-foundation 0.3.2: Zlib OR Apache-2.0 OR MIT
 - objc2-core-audio 0.3.2: Zlib OR Apache-2.0 OR MIT
 - objc2-core-audio-types 0.3.2: Zlib OR Apache-2.0 OR MIT
 - objc2-core-data 0.2.2: MIT
@@ -508,12 +497,12 @@ Their licence is the one named here; its text stands below with the packages tha
 - objc2-foundation 0.2.2: MIT
 - objc2-foundation 0.3.2: MIT
 - objc2-io-surface 0.3.2: Zlib OR Apache-2.0 OR MIT
+- objc2-media-player 0.3.2: Zlib OR Apache-2.0 OR MIT
 - objc2-metal 0.2.2: MIT
 - objc2-metal 0.3.2: Zlib OR Apache-2.0 OR MIT
 - objc2-quartz-core 0.2.2: MIT
 - objc2-quartz-core 0.3.2: Zlib OR Apache-2.0 OR MIT
 - objc2-uniform-type-identifiers 0.3.2: Zlib OR Apache-2.0 OR MIT
-- ogg_pager 0.8.0: MIT OR Apache-2.0, Serial
 - pageant 0.2.5: Apache-2.0, Eugene
 - profiling 1.0.18: MIT OR Apache-2.0, Philip Degarmo
 - russh 0.67.1: Apache-2.0, Pierre-Étienne Meunier
@@ -619,7 +608,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-## adler2 2.0.1, allocator-api2 0.2.22, curve25519-dalek-derive 0.1.1, displaydoc 0.2.7, enumn 0.1.14, fastrand 2.5.0, glow 0.17.0, group 0.14.0, itoa 1.0.19, khronos-egl 6.0.0, lazy_static 1.5.1, once_cell 1.21.4, paste 1.0.15, pin-project-lite 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rsa 0.10.0, rustc-hash 1.1.0, rustc-hash 2.1.5, rustix 1.1.7, serde 1.0.230, serde_bytes 0.11.19, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, smol_str 0.2.2, syn 2.0.119, syn 3.0.10, thiserror 2.0.24, thiserror-impl 2.0.24, typeid 1.0.3, unicode-ident 1.0.27, utf8-zero 0.8.1, zmij 1.0.23
+## adler2 2.0.1, allocator-api2 0.2.22, curve25519-dalek-derive 0.1.1, displaydoc 0.2.7, enumn 0.1.14, fastrand 2.5.0, glow 0.17.0, group 0.14.0, itoa 1.0.19, khronos-egl 6.0.0, lazy_static 1.5.1, once_cell 1.21.4, pin-project-lite 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rsa 0.10.0, rustc-hash 1.1.0, rustc-hash 2.1.5, rustix 1.1.7, serde 1.0.230, serde_bytes 0.11.19, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, smol_str 0.2.2, syn 2.0.119, syn 3.0.10, thiserror 2.0.24, thiserror-impl 2.0.24, typeid 1.0.3, unicode-ident 1.0.27, utf8-zero 0.8.1, zmij 1.0.23
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -1751,32 +1740,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## base64 0.22.1
-
-```text
-The MIT License (MIT)
-
-Copyright (c) 2015 Alice Maz
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-```
-
 ## base64 0.23.1
 
 ```text
@@ -2152,7 +2115,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## cgl 0.3.2, core-foundation 0.10.1, core-foundation 0.9.4, core-foundation-sys 0.8.7, core-graphics 0.23.2, core-graphics 0.25.0, core-graphics-types 0.1.3, core-graphics-types 0.2.0, euclid 0.22.14
+## cgl 0.3.2, core-foundation 0.10.1, core-foundation 0.9.4, core-foundation-sys 0.8.7, core-graphics 0.23.2, core-graphics-types 0.1.3, euclid 0.22.14
 
 ```text
 Copyright (c) 2012-2013 Mozilla Foundation
@@ -3769,6 +3732,102 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+## fdk-aac-sys 0.5.0
+
+```text
+Software License for The Fraunhofer FDK AAC Codec Library for Android
+
+© Copyright  1995 - 2018 Fraunhofer-Gesellschaft zur Förderung der angewandten
+Forschung e.V. All rights reserved.
+
+ 1.    INTRODUCTION
+The Fraunhofer FDK AAC Codec Library for Android ("FDK AAC Codec") is software
+that implements the MPEG Advanced Audio Coding ("AAC") encoding and decoding
+scheme for digital audio. This FDK AAC Codec software is intended to be used on
+a wide variety of Android devices.
+
+AAC's HE-AAC and HE-AAC v2 versions are regarded as today's most efficient
+general perceptual audio codecs. AAC-ELD is considered the best-performing
+full-bandwidth communications codec by independent studies and is widely
+deployed. AAC has been standardized by ISO and IEC as part of the MPEG
+specifications.
+
+Patent licenses for necessary patent claims for the FDK AAC Codec (including
+those of Fraunhofer) may be obtained through Via Licensing
+(www.vialicensing.com) or through the respective patent owners individually for
+the purpose of encoding or decoding bit streams in products that are compliant
+with the ISO/IEC MPEG audio standards. Please note that most manufacturers of
+Android devices already license these patent claims through Via Licensing or
+directly from the patent owners, and therefore FDK AAC Codec software may
+already be covered under those patent licenses when it is used for those
+licensed purposes only.
+
+Commercially-licensed AAC software libraries, including floating-point versions
+with enhanced sound quality, are also available from Fraunhofer. Users are
+encouraged to check the Fraunhofer website for additional applications
+information and documentation.
+
+2.    COPYRIGHT LICENSE
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted without payment of copyright license fees provided that you
+satisfy the following conditions:
+
+You must retain the complete text of this software license in redistributions of
+the FDK AAC Codec or your modifications thereto in source code form.
+
+You must retain the complete text of this software license in the documentation
+and/or other materials provided with redistributions of the FDK AAC Codec or
+your modifications thereto in binary form. You must make available free of
+charge copies of the complete source code of the FDK AAC Codec and your
+modifications thereto to recipients of copies in binary form.
+
+The name of Fraunhofer may not be used to endorse or promote products derived
+from this library without prior written permission.
+
+You may not charge copyright license fees for anyone to use, copy or distribute
+the FDK AAC Codec software or your modifications thereto.
+
+Your modified versions of the FDK AAC Codec must carry prominent notices stating
+that you changed the software and the date of any change. For modified versions
+of the FDK AAC Codec, the term "Fraunhofer FDK AAC Codec Library for Android"
+must be replaced by the term "Third-Party Modified Version of the Fraunhofer FDK
+AAC Codec Library for Android."
+
+3.    NO PATENT LICENSE
+
+NO EXPRESS OR IMPLIED LICENSES TO ANY PATENT CLAIMS, including without
+limitation the patents of Fraunhofer, ARE GRANTED BY THIS SOFTWARE LICENSE.
+Fraunhofer provides no warranty of patent non-infringement with respect to this
+software.
+
+You may use this FDK AAC Codec software or modifications thereto only for
+purposes that are authorized by appropriate patent licenses.
+
+4.    DISCLAIMER
+
+This FDK AAC Codec software is provided by Fraunhofer on behalf of the copyright
+holders and contributors "AS IS" and WITHOUT ANY EXPRESS OR IMPLIED WARRANTIES,
+including but not limited to the implied warranties of merchantability and
+fitness for a particular purpose. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE for any direct, indirect, incidental, special, exemplary,
+or consequential damages, including but not limited to procurement of substitute
+goods or services; loss of use, data, or profits, or business interruption,
+however caused and on any theory of liability, whether in contract, strict
+liability, or tort (including negligence), arising in any way out of the use of
+this software, even if advised of the possibility of such damage.
+
+5.    CONTACT INFORMATION
+
+Fraunhofer Institute for Integrated Circuits IIS
+Attention: Audio and Multimedia Departments - FDK AAC LL
+Am Wolfsmantel 33
+91058 Erlangen, Germany
+
+www.iis.fraunhofer.de/amm
+amm-info@iis.fraunhofer.de
+```
+
 ## fearless_simd 1.4.0, kurbo 0.13.2, peniko 0.6.1, polycool 0.4.0
 
 ```text
@@ -4839,6 +4898,19 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+## if-addrs 0.16.0
+
+```text
+Copyright 2018 MaidSafe.net limited.
+Copyright 2020 messense
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
 ## indexmap 2.15.0
 
 ```text
@@ -5856,32 +5928,6 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS
 OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
 WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-```
-
-## objc 0.2.7
-
-```text
-MIT License
-
-Copyright (c) Steven Sheldon
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ```
 
 ## option-ext 0.2.0
@@ -8300,32 +8346,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## souvlaki 0.9.3
-
-```text
-MIT License
-
-Copyright (c) 2021 Aldo Acevedo
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
 ## ssh-derive 0.4.2
 
 ```text
@@ -8822,32 +8842,6 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
-```
-
-## symphonia-adapter-libopus 0.3.0
-
-```text
-MIT License
-
-Copyright (c) 2025 Austin Schey
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ```
 
 ## synstructure 0.14.0
