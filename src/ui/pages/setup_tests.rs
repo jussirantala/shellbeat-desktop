@@ -407,17 +407,16 @@ fn folders_are_added_switched_and_removed() {
     rig.harness.get_by_role(Role::ListItem).click();
     rig.harness.run_steps(4);
     assert!(rig.library().local_folders()[0].enabled, "only the switch");
-    let switch = |rig: &mut Rig| {
+    // The library follows in the background, without a scan to wait for.
+    let switch = |rig: &mut Rig, tracks| {
         let role = Role::Switch;
         rig.harness.get_by_role_and_label(role, &name).click();
         rig.harness.run_steps(4);
-        rig.settle();
+        rig.wait(|pages| pages.library.track_count() == tracks);
     };
-    switch(&mut rig);
+    switch(&mut rig, 0);
     rig.expect("Switched off");
-    assert_eq!(rig.library().track_count(), 0);
-    switch(&mut rig);
-    assert_eq!(rig.library().track_count(), 2);
+    switch(&mut rig, 2);
 
     // Several at once from the file manager, on any page; the scans follow each other.
     rig.harness.state_mut().shell.page = Page::Settings;
