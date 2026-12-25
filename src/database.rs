@@ -129,7 +129,9 @@ mod tests {
         let separator = MAIN_SEPARATOR;
         let inside = format!("{separator}m{separator}Ä_%{separator}1.mp3");
         let sibling = format!("{separator}m{separator}Ä_%2{separator}1.mp3");
-        let local = [track("", &inside), track("", &sibling)];
+        // Rows come back sorted by path, and '\\' sorts after '2' while '/' sorts before it.
+        let mut local = [track("", &inside), track("", &sibling)];
+        local.sort_by(|a, b| a.path.cmp(&b.path));
         let remote = [track("srv", &inside)];
         database.replace_source_tracks("", &local).unwrap();
         database.replace_source_tracks("srv", &remote).unwrap();
