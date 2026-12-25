@@ -20,10 +20,12 @@ cpal = "0.18"
 directories = "6"
 eframe = "0.38"
 egui_extras = { version = "0.38", features = ["image"] }
+fdk-aac-sys = "0.5"
 fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 keyring = "4"
 lofty = "0.26"
+opusic-sys = "0.7"
 regex = "1"
 # Only for its features: macOS ssh-keygen encrypts PKCS#8 keys with SHA-1, old OpenSSL with 3DES.
 pkcs8 = { version = "0.11", features = ["3des", "sha1-insecure"] }
@@ -37,7 +39,6 @@ serde_json = "1"
 sha1 = "0.11"
 souvlaki = "0.9"
 symphonia = { version = "0.6", features = ["all"] }
-symphonia-adapter-libopus = "0.3"
 sys-locale = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }

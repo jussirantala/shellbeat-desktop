@@ -1,48 +1,33 @@
 //! Decodes a track on its own thread into a short buffer that the sound card's callback empties.
 
+mod aac;
+mod edits;
+mod frames;
+mod media;
+mod opus;
+
+use self::media::{Chunk, Media};
 use crate::playback::{AudioBackend, BackendError, BackendStatus};
-use crate::stream_cache::{StreamJob, StreamReader};
+use crate::stream_cache::StreamJob;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler, WindowFunction};
 use std::collections::VecDeque;
-use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
-use symphonia::core::audio::{AudioSpec, Channels, Position};
-use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
-use symphonia::core::codecs::registry::CodecRegistry;
-use symphonia::core::errors::Error as MediaError;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::FORMAT_ID_OGG;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::packet::Packet;
-use symphonia::core::units::{Time, TimeBase, Timestamp};
+use symphonia::core::audio::{AudioSpec, ChannelLabel, Channels, Position};
 
 const BUFFER_MS: usize = 500;
 /// Buffered before the sound starts, so that a slow start does not stutter.
 const PRIME_MS: usize = 100;
-/// Decoded and dropped before a seek target: Opus and MP3 need it to settle.
-const PREROLL_MS: u64 = 150;
 /// How often the decoder looks for room in the buffer; the sound card's callback never wakes it.
 const REFILL: Duration = Duration::from_millis(20);
-// What a file may claim; the resampler and the mixer allocate in proportion.
-const MAX_RATE: u32 = 768_000;
-const MAX_CHANNELS: usize = 64;
-
-static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
-    let mut registry = CodecRegistry::new();
-    symphonia::default::register_enabled_codecs(&mut registry);
-    registry.register_audio_decoder::<symphonia_adapter_libopus::OpusDecoder>();
-    registry
-});
+/// Has to accompany every copy of the program.
+pub const FDK_AAC_LICENSE: &str = include_str!("../licenses/FDK-AAC.txt");
 
 #[derive(Clone)]
 pub enum AudioSource {
@@ -414,12 +399,12 @@ fn decode_step<'a>(
         Some(media) => media,
         None => {
             let opened = Media::open(source, &shared.interrupt)?;
-            shared.lock().duration_ms = opened.duration_ms;
+            shared.lock().duration_ms = opened.duration_ms();
             media.insert(opened)
         }
     };
     if let Some(ms) = *target {
-        if media.duration_ms.is_some_and(|duration| ms >= duration) {
+        if media.duration_ms().is_some_and(|duration| ms >= duration) {
             *target = None;
             return Ok(None);
         }
@@ -427,244 +412,6 @@ fn decode_step<'a>(
         *target = None;
     }
     media.decode()
-}
-
-struct Chunk<'a> {
-    samples: &'a [f32],
-    spec: AudioSpec,
-    start_ms: Option<u64>,
-}
-
-struct Media {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
-    time_base: Option<TimeBase>,
-    /// Encoder delay that the container counts as playing time.
-    delay_ms: f64,
-    duration_ms: Option<u64>,
-    /// After a seek: drop everything before this position.
-    skip_to_ms: Option<f64>,
-    decoded_any: bool,
-    samples: Vec<f32>,
-}
-
-impl Media {
-    fn open(source: &AudioSource, interrupt: &Arc<AtomicBool>) -> Result<Self, BackendError> {
-        let failed = |_| BackendError::Media;
-        let (input, name): (Box<dyn MediaSource>, String) = match source {
-            AudioSource::LocalFile(path) => {
-                let file = File::open(path).map_err(failed)?;
-                (Box::new(file), path.to_string_lossy().into_owned())
-            }
-            AudioSource::Stream {
-                job,
-                name_hint,
-                seekable,
-            } => {
-                let reader = StreamReader::open(job.clone(), interrupt.clone()).map_err(failed)?;
-                let input = StreamInput {
-                    seekable: *seekable && reader.size().is_some(),
-                    reader,
-                };
-                (Box::new(input), name_hint.clone())
-            }
-        };
-        let mut hint = Hint::new();
-        if let Some((_, extension)) = name.rsplit_once('.') {
-            hint.with_extension(extension);
-        }
-        let stream = MediaSourceStream::new(input, Default::default());
-        let format = symphonia::default::get_probe()
-            .probe(
-                &hint,
-                stream,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|_| BackendError::Media)?;
-        let track = select_track(&*format)?;
-        Ok(Self {
-            format,
-            decoder: track.decoder,
-            track_id: track.id,
-            time_base: track.time_base,
-            delay_ms: track.delay_ms,
-            duration_ms: track.duration_ms.filter(|_| source.seekable()),
-            skip_to_ms: None,
-            decoded_any: false,
-            samples: Vec::new(),
-        })
-    }
-
-    fn seek(
-        &mut self,
-        ms: u64,
-        source: &AudioSource,
-        interrupt: &Arc<AtomicBool>,
-    ) -> Result<(), BackendError> {
-        // An accurate seek can read everything up to the target, which may not be downloaded yet.
-        let mode = match source {
-            AudioSource::Stream { job, .. } if !job.file.is_complete() => SeekMode::Coarse,
-            _ => SeekMode::Accurate,
-        };
-        let nanos = (ms.saturating_sub(PREROLL_MS) as f64 + self.delay_ms) * 1e6;
-        let to = SeekTo::Time {
-            time: Time::try_from_nanos_i128(nanos as i128).ok_or(BackendError::Media)?,
-            track_id: Some(self.track_id),
-        };
-        if self.format.seek(mode, to).is_ok() {
-            self.decoder.reset();
-        } else {
-            // No usable index: decode from the start up to the target.
-            *self = Self::open(source, interrupt)?;
-        }
-        self.skip_to_ms = Some(ms as f64);
-        Ok(())
-    }
-
-    fn decode(&mut self) -> Result<Option<Chunk<'_>>, BackendError> {
-        loop {
-            let packet = match self.format.next_packet() {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return self.end(),
-                Err(MediaError::ResetRequired) => {
-                    let track = select_track(&*self.format)?; // a chained stream begins
-                    (self.decoder, self.track_id) = (track.decoder, track.id);
-                    (self.time_base, self.delay_ms) = (track.time_base, track.delay_ms);
-                    continue;
-                }
-                Err(MediaError::IoError(error))
-                    if error.kind() != std::io::ErrorKind::UnexpectedEof =>
-                {
-                    return Err(BackendError::Media);
-                }
-                Err(_) => return self.end(), // cut off or followed by junk
-            };
-            if packet.track_id != self.track_id {
-                continue;
-            }
-            let Ok(buffer) = self.decoder.decode(&packet) else {
-                continue; // a damaged packet; the next one may be fine
-            };
-            let spec = buffer.spec().clone();
-            let frames = buffer.frames();
-            if frames == 0 {
-                continue;
-            }
-            let channels = spec.channels().count();
-            if !(1..=MAX_RATE).contains(&spec.rate()) || !(1..=MAX_CHANNELS).contains(&channels) {
-                return Err(BackendError::Media);
-            }
-            buffer.copy_to_vec_interleaved(&mut self.samples);
-            self.decoded_any = true;
-            let mut skip = 0;
-            let mut start_ms = None;
-            if let Some(target) = self.skip_to_ms {
-                let frame_ms = 1000.0 / f64::from(spec.rate());
-                let start = self
-                    .time_base
-                    .and_then(|base| start_of(&packet, base, frames as f64 * frame_ms))
-                    .map_or(target, |start| start - self.delay_ms);
-                let before = ((target - start) / frame_ms).round();
-                if before >= frames as f64 {
-                    continue;
-                }
-                skip = before.max(0.0) as usize;
-                start_ms = Some(start.max(target) as u64);
-                self.skip_to_ms = None;
-            }
-            return Ok(Some(Chunk {
-                samples: &self.samples[skip * channels..],
-                spec,
-                start_ms,
-            }));
-        }
-    }
-
-    fn end(&self) -> Result<Option<Chunk<'_>>, BackendError> {
-        (self.decoded_any || self.skip_to_ms.is_some())
-            .then_some(None)
-            .ok_or(BackendError::Media)
-    }
-}
-
-/// Position of a packet's first decoded frame. Decoders drop frames from the start of a packet without telling, so it
-/// is counted back from the packet's end.
-fn start_of(packet: &Packet, base: TimeBase, decoded_ms: f64) -> Option<f64> {
-    let ms = |ts: Timestamp| Some(base.calc_time(ts)?.as_secs_f64() * 1000.0);
-    if packet.dur.is_zero() {
-        return ms(packet.pts);
-    }
-    let end = packet
-        .pts
-        .checked_add(packet.trim_start)?
-        .checked_add(packet.dur)?;
-    Some(ms(end)? - decoded_ms)
-}
-
-struct SelectedTrack {
-    id: u32,
-    decoder: Box<dyn AudioDecoder>,
-    time_base: Option<TimeBase>,
-    delay_ms: f64,
-    duration_ms: Option<u64>,
-}
-
-fn select_track(format: &dyn FormatReader) -> Result<SelectedTrack, BackendError> {
-    let track = format
-        .default_track(TrackType::Audio)
-        .ok_or(BackendError::Media)?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|params| params.audio());
-    let params = params.ok_or(BackendError::Media)?;
-    let decoder = CODECS
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|_| BackendError::Media)?;
-    let ogg_opus = params.codec == CODEC_ID_OPUS && format.format_info().format == FORMAT_ID_OGG;
-    let delay = track.delay.filter(|_| ogg_opus).unwrap_or(0);
-    let delay_ms = f64::from(delay) / 48.0;
-    let duration = track
-        .time_base
-        .zip(track.duration)
-        .and_then(|(base, duration)| base.calc_duration(duration));
-    Ok(SelectedTrack {
-        id: track.id,
-        decoder,
-        time_base: track.time_base,
-        delay_ms,
-        duration_ms: duration
-            .map(|time| (time.as_secs_f64() * 1000.0 - delay_ms) as u64)
-            .filter(|&ms| ms > 0),
-    })
-}
-
-struct StreamInput {
-    reader: StreamReader,
-    seekable: bool,
-}
-
-impl std::io::Read for StreamInput {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.reader.read(buffer)
-    }
-}
-
-impl std::io::Seek for StreamInput {
-    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.reader.seek(to)
-    }
-}
-
-impl MediaSource for StreamInput {
-    fn is_seekable(&self) -> bool {
-        self.seekable
-    }
-    fn byte_len(&self) -> Option<u64> {
-        self.reader.size()
-    }
 }
 
 // ---- channel mapping and resampling
@@ -722,7 +469,7 @@ impl Mixer {
 
 fn gains(input: &Channels, outputs: usize) -> Vec<Vec<f32>> {
     let count = input.count();
-    if count == outputs {
+    if count == outputs && !matches!(input, Channels::Ambisonic(_) | Channels::Custom(_)) {
         let row = |i| (0..outputs).map(|o| f32::from(o == i)).collect();
         return (0..count).map(row).collect();
     }
@@ -730,11 +477,20 @@ fn gains(input: &Channels, outputs: usize) -> Vec<Vec<f32>> {
     let sides: Vec<[f32; 2]> = match input {
         _ if count == 1 => vec![[1.0, 1.0]],
         Channels::Positioned(positions) => positions.iter().map(sides_of).collect(),
+        Channels::Ambisonic(_) => (0..count as u16).map(ambisonic_sides).collect(),
+        Channels::Custom(labels) => labels
+            .iter()
+            .map(|label| match label {
+                ChannelLabel::Positioned(position) => sides_of(*position),
+                ChannelLabel::Ambisonic(number) => ambisonic_sides(*number),
+                _ => [0.5, 0.5],
+            })
+            .collect(),
         _ => (0..count)
             .map(|i| if i % 2 == 0 { [1.0, 0.0] } else { [0.0, 1.0] })
             .collect(),
     };
-    let sum = |side: usize| sides.iter().map(|gain| gain[side]).sum::<f32>();
+    let sum = |side: usize| sides.iter().map(|gain| gain[side].abs()).sum::<f32>();
     let scale = 1.0 / sum(0).max(sum(1)).max(1.0); // cannot clip
     let row = |[left, right]: &[f32; 2]| {
         let mut row = vec![0.0; outputs];
@@ -748,7 +504,17 @@ fn gains(input: &Channels, outputs: usize) -> Vec<Vec<f32>> {
     sides.iter().map(row).collect()
 }
 
-/// Left and right gain of a speaker in a stereo downmix.
+/// Two virtual microphones that point left and right: half of the sound pressure, plus or minus half of the left-right
+/// component (RFC 8486, section 4.2).
+fn ambisonic_sides(number: u16) -> [f32; 2] {
+    match number {
+        0 => [0.5, 0.5],
+        1 => [0.5, -0.5],
+        _ => [0.0, 0.0],
+    }
+}
+
+/// Left and right gain of a speaker in a stereo downmix (ITU-R BS.775).
 fn sides_of(position: Position) -> [f32; 2] {
     const HALF_POWER: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let left = Position::REAR_LEFT
@@ -771,6 +537,8 @@ fn sides_of(position: Position) -> [f32; 2] {
         Position::FRONT_LEFT => [1.0, 0.0],
         Position::FRONT_RIGHT => [0.0, 1.0],
         Position::LFE1 | Position::LFE2 => [0.0, 0.0],
+        // Both surround channels at -3 dB, each of which is folded at -3 dB.
+        Position::REAR_CENTER | Position::TOP_REAR_CENTER => [0.5, 0.5],
         _ if left.contains(position) => [HALF_POWER, 0.0],
         _ if right.contains(position) => [0.0, HALF_POWER],
         _ => [HALF_POWER, HALF_POWER],
@@ -1013,6 +781,8 @@ impl AudioBackend for AudioPlayer {
 
 #[cfg(test)]
 mod tests {
+    mod codecs;
+
     use super::*;
     use crate::growing::Failure;
     use crate::stream_cache::{RemoteFetch, StreamCache, StreamRequest};
@@ -1340,7 +1110,7 @@ mod tests {
         rig.wait_for(lost);
     }
 
-    /// Encodes with ffmpeg; `None` where it is not installed.
+    /// Encodes with ffmpeg; `None` where it is not installed, except in CI, which has to test everything.
     fn encode(wav: &Path, name: &str, arguments: &[&str]) -> Option<PathBuf> {
         let out = wav.with_file_name(name);
         let mut command = Command::new("ffmpeg");
@@ -1349,7 +1119,8 @@ mod tests {
             .arg(wav);
         match command.args(arguments).arg(&out).status() {
             Ok(status) => assert!(status.success(), "{name}"),
-            Err(_) => {
+            Err(error) => {
+                assert!(std::env::var_os("CI").is_none(), "ffmpeg: {error}");
                 eprintln!("ffmpeg is not installed: {name} was not tested");
                 return None;
             }
@@ -1361,16 +1132,16 @@ mod tests {
     fn plays_and_seeks_compressed_formats() {
         let dir = tempfile::tempdir().unwrap();
         let wav = write(&dir, "a.wav", &two_tones(48_000));
-        // The allowance in ms covers the padding that AAC streams do not mark.
+        // The allowance in ms covers the delay and padding that ADTS cannot mark.
         let formats: [(&str, &[&str], f64); 8] = [
             ("a.flac", &[], 0.0),
             ("a.mp3", &["-b:a", "128k"], 0.0),
             ("vbr.mp3", &["-q:a", "4"], 0.0),
             ("a.opus", &["-c:a", "libopus"], 0.0),
-            ("a.m4a", &["-c:a", "aac"], 50.0),
+            ("a.m4a", &["-c:a", "aac"], 0.0),
             ("a.aac", &["-c:a", "aac"], 50.0),
             ("alac.m4a", &["-c:a", "alac"], 0.0),
-            ("a.ogg", &["-c:a", "vorbis", "-strict", "-2"], 25.0),
+            ("a.ogg", &["-c:a", "vorbis", "-strict", "-2"], 0.0),
         ];
         for (name, arguments, allowance) in formats {
             let Some(path) = encode(&wav, name, arguments) else {
