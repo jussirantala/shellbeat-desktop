@@ -6,8 +6,6 @@ Sailfish OS. The server needs no extra software, only SSH.
 
 ![Album list and the playing track](docs/albums.png)
 
-**Status:** ready for its first release; there is nothing to install yet.
-
 ## Features
 
 **Library**
@@ -45,7 +43,7 @@ The program is in English and Finnish.
 
 ## Install
 
-Needs macOS 11 or Windows 10 (x64), or newer. Once a version is out, download it from the
+Needs macOS 11 or Windows 10 (x64), or newer. Download the `.dmg` (macOS) or the `.zip` (Windows) from the
 [Releases](https://github.com/jussirantala/shellbeat-desktop/releases) page. The packages are not signed with a paid
 certificate, so the system warns once:
 
